@@ -1,7 +1,7 @@
-const AUTO_HOVER = true;
 const NPC = 'img[data-tutorial^="giver-"]';
 const POPOVER = '.mantine-Popover-dropdown';
 const BEST = 'mafia-xp-best';
+const SCANNING = 'mafia-xp-scanning';
 const missions = new Map();
 
 let map = '';
@@ -15,20 +15,20 @@ const onPage = () => location.pathname.startsWith('/game/godfather');
 const normalize = text => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
   .toLowerCase().replace(/[^a-z0-9]/g, '');
 
-function visible(el) {
+function visible(el, ignoreOpacity = false) {
   const r = el.getBoundingClientRect();
   return r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 &&
     r.left < innerWidth && r.top < innerHeight &&
-    (!el.checkVisibility || el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true}));
+    (!el.checkVisibility || el.checkVisibility({checkOpacity: !ignoreOpacity, checkVisibilityCSS: true}));
 }
 
 function npcs() {
-  return onPage() ? [...document.querySelectorAll(NPC)].filter(visible) : [];
+  return onPage() ? [...document.querySelectorAll(NPC)].filter(el => visible(el)) : [];
 }
 
-function popovers() {
+function popovers(hidden = false) {
   return [...document.querySelectorAll(POPOVER)].filter(p =>
-    visible(p) && p.textContent.includes('Complete mission'));
+    visible(p, hidden) && p.textContent.includes('Complete mission'));
 }
 
 function number(text) {
@@ -90,25 +90,39 @@ function highlight(list) {
 
 async function scan(list, token) {
   scanning = true;
+  document.documentElement.classList.add(SCANNING);
+
   try {
-    for (const npc of list) {
+    for (let i = 0; i < list.length; i++) {
+      const npc = list[i];
       if (token !== revision || !npc.isConnected || !onPage()) break;
+
       mouse(npc, 'mouseover');
       try {
-        for (let i = 0; i < 15; i++) {
-          await wait(100);
-          if (token !== revision) break;
-          if (popovers().some(popup => read(npc, popup))) break;
-          if (i === 6) mouse(npc, 'mouseenter');
+        const start = performance.now();
+        let fallback = false;
+
+        while (token === revision && npc.isConnected && onPage() && performance.now() - start < 1500) {
+          if (popovers(true).some(popup => read(npc, popup))) break;
+          if (!fallback && performance.now() - start >= 250) {
+            mouse(npc, 'mouseenter');
+            fallback = true;
+          }
+          await wait(25);
         }
       } finally {
-        mouse(npc, 'mouseout');
-        mouse(npc, 'mouseleave');
+        if (!(token !== revision && npc.matches(':hover'))) {
+          mouse(npc, 'mouseout');
+          mouse(npc, 'mouseleave');
+        }
       }
-      await wait(600);
+
+      if (token !== revision) break;
+      if (i < list.length - 1) await wait(60);
     }
 
     if (token === revision) {
+      highlight(npcs());
       console.table([...missions.values()]);
       if (list.some(npc => !missions.has(key(npc)))) {
         console.warn('[Mafia XP] Missing missions. Hover over the remaining NPCs manually.');
@@ -117,6 +131,11 @@ async function scan(list, token) {
   } catch (error) {
     console.warn('[Mafia XP]', error);
   } finally {
+    const end = performance.now() + 400;
+    while (token === revision && popovers(true).length && performance.now() < end) {
+      await wait(25);
+    }
+    document.documentElement.classList.remove(SCANNING);
     scanning = false;
   }
 }
@@ -127,17 +146,16 @@ function tick() {
 
   if (current !== map) {
     map = current;
-    reset(800);
+    reset(150);
   }
   if (!list.length) return;
 
   const open = popovers();
-  const modal = [...document.querySelectorAll('.mantine-Modal-content')].some(visible);
+  const modal = [...document.querySelectorAll('.mantine-Modal-content')].some(el => visible(el));
 
-  if (!scanning && scanAt && Date.now() >= scanAt &&
-      (!AUTO_HOVER || (!open.length && !modal && !document.hidden))) {
+  if (!scanning && scanAt && Date.now() >= scanAt && !open.length && !modal && !document.hidden) {
     scanAt = 0;
-    if (AUTO_HOVER) scan(list, revision);
+    scan(list, revision);
   }
 
   if (!scanning && !scanAt) {
@@ -147,10 +165,14 @@ function tick() {
   highlight(list);
 }
 
+document.addEventListener('pointerover', event => {
+  if (event.isTrusted && scanning && event.target.closest?.(NPC)) reset(150);
+}, true);
+
 document.addEventListener('click', event => {
   if (event.isTrusted && onPage() &&
       (event.target.closest?.(NPC) || popovers().length)) reset(1800);
 }, true);
 
-setInterval(tick, 400);
+setInterval(tick, 200);
 tick();

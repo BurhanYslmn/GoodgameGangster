@@ -4,3 +4,9 @@ img.mafia-xp-best {
           drop-shadow(0 2px 0 #00ff40)
           drop-shadow(0 -2px 0 #00ff40) !important;
 }
+
+html.mafia-xp-scanning .mantine-Popover-dropdown:has(img[src*="/assets/energy-"]):has(img[src*="/assets/brain-"]) {
+  opacity: 0 !important;
+  transition: none !important;
+  pointer-events: none !important;
+}
