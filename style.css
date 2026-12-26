@@ -1,0 +1,6 @@
+img.mafia-xp-best {
+  filter: drop-shadow(2px 0 0 #00ff40)
+          drop-shadow(-2px 0 0 #00ff40)
+          drop-shadow(0 2px 0 #00ff40)
+          drop-shadow(0 -2px 0 #00ff40) !important;
+}
