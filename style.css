@@ -1,8 +1,12 @@
-img.mafia-xp-best {
-  filter: drop-shadow(2px 0 0 #00ff40)
-          drop-shadow(-2px 0 0 #00ff40)
-          drop-shadow(0 2px 0 #00ff40)
-          drop-shadow(0 -2px 0 #00ff40) !important;
+img.mafia-xp-best { --mafia-outline: #00ff40; }
+img.mafia-cash-best { --mafia-outline: #ff3030; }
+img.mafia-activity-best { --mafia-outline: #ff9500; }
+
+img.mafia-xp-best, img.mafia-cash-best, img.mafia-activity-best {
+  filter: drop-shadow(2px 0 0 var(--mafia-outline))
+          drop-shadow(-2px 0 0 var(--mafia-outline))
+          drop-shadow(0 2px 0 var(--mafia-outline))
+          drop-shadow(0 -2px 0 var(--mafia-outline)) !important;
 }
 
 html.mafia-xp-scanning .mantine-Popover-dropdown:has(img[src*="/assets/energy-"]) {

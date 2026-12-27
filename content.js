@@ -1,6 +1,9 @@
 const NPC = 'img[data-tutorial^="giver-"]';
 const POPOVER = '.mantine-Popover-dropdown';
-const BEST = 'mafia-xp-best';
+const BEST = {xp: 'mafia-xp-best', cash: 'mafia-cash-best', activity: 'mafia-activity-best'};
+const BEST_SELECTOR = Object.values(BEST).map(name => `.${name}`).join(',');
+const MODES = {xp: 'XP', cash: 'Cash', activity: 'Activity Points'};
+let optimization = 'xp';
 const SCANNING = 'mafia-xp-scanning';
 const missions = new Map();
 const stats = {drinks: 0, cash: 0, xp: 0, missions: 0};
@@ -8,6 +11,11 @@ const DRINK_LIMIT = 10;
 let dailyDrinks = null;
 let freeDrinks = null;
 let dailyScanDone = false;
+let nextDailyCheckAt = 0;
+let refreshDrinksRequested = false;
+let readingPanel = false;
+let idleScanStatus = '';
+const PROTOCOL = 13;
 let idleMapReady = false;
 let idleNpcs = [];
 
@@ -20,24 +28,64 @@ let autoRefill = false;
 let refillPending = false;
 let runId = 0;
 let runTask = null;
+let closeBackground = null;
 let status = 'Ready.';
+let clockReady = false;
+let backgroundTab = false;
+let fallbackFrames = 0;
+const waiters = new Set();
+const inBackground = () => document.hidden || (clockReady && backgroundTab);
+
+document.addEventListener('mafia-xp-clock-fallback', () => {
+  if (!clockReady) return;
+  if (++fallbackFrames === 1) console.info('[Mafia XP] Native frames stalled. Background frame clock is active.');
+});
+
+function clockEvent(name) {
+  document.dispatchEvent(new Event(`mafia-xp-clock-${name}`));
+}
+
+function startClock() {
+  let acknowledged = false;
+  const ack = () => { acknowledged = true; };
+  document.addEventListener('mafia-xp-clock-ready', ack, {once: true});
+  clockEvent('start');
+  document.removeEventListener('mafia-xp-clock-ready', ack);
+  if (!acknowledged) throw new Error('Game frame clock missing. Refresh the game after updating the extension.');
+  clockReady = true;
+  fallbackFrames = 0;
+}
+
+function pulseClock(background) {
+  backgroundTab = !!background;
+  clockEvent('pulse');
+  for (const wake of [...waiters]) wake();
+}
+
+function stopClock() {
+  clockReady = false;
+  backgroundTab = false;
+  clockEvent('stop');
+  for (const wake of [...waiters]) wake(true);
+}
+
 
 // UI timeouts must not expire just because Chrome suspended a hidden tab.
 let uiTime = 0;
 let lastUiTick = performance.now();
-let wasHidden = document.hidden;
+let wasHidden = inBackground();
 function uiNow() {
   const now = performance.now();
   const elapsed = Math.max(0, now - lastUiTick);
-  uiTime += wasHidden || document.hidden ? Math.min(elapsed, 250) : elapsed;
+  uiTime += wasHidden || inBackground() ? Math.min(elapsed, 250) : elapsed;
   lastUiTick = now;
-  wasHidden = document.hidden;
+  wasHidden = inBackground();
   return uiTime;
 }
 document.addEventListener('visibilitychange', uiNow);
 document.addEventListener('resume', uiNow);
 
-// The extension worker provides short delays when the game tab is hidden.
+// Use the extension worker for short delays during an automation run.
 // Keep a local timer as a fallback if the worker is unavailable.
 function wait(ms) {
   return new Promise(resolve => {
@@ -45,15 +93,20 @@ function wait(ms) {
     let done = false;
     let requested = false;
     const timer = setTimeout(finish, ms);
+    function wake(force = false) {
+      if (force || performance.now() >= end) finish();
+    }
+    waiters.add(wake);
     function finish() {
       if (done) return;
       done = true;
+      waiters.delete(wake);
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', request);
       resolve();
     }
     function request() {
-      if (done || requested || !document.hidden || !globalThis.chrome?.runtime?.sendMessage) return;
+      if (done || requested || clockReady || (!running && !document.hidden) || !globalThis.chrome?.runtime?.sendMessage) return;
       requested = true;
       try {
         chrome.runtime.sendMessage({mafiaXPWait: Math.ceil(Math.max(0, end - performance.now()))}, reply => {
@@ -123,19 +176,78 @@ function number(text) {
   return text?.trim() ? Number(text.trim().replace(/,/g, '')) : NaN;
 }
 
-function value(root, icon) {
-  const img = root.querySelector(`img[src*="/assets/${icon}-"]`);
-  const numeric = /^\d[\d,]*(?:\.\d+)?$/;
+function iconKind(img) {
+  const file = (img.getAttribute('src') || '').split(/[?#]/)[0].split('/').pop() || '';
+  const name = file.toLowerCase();
+  const labels = [img.getAttribute('alt'), img.getAttribute('title'), img.getAttribute('aria-label')]
+    .filter(Boolean).map(normalize);
+  if (/^energy[-_.]/.test(name) || labels.includes('energy')) return 'energy';
+  if (/^brain[-_.]/.test(name) || labels.some(label => ['brain', 'xp', 'experience', 'experiencepoints'].includes(label))) return 'brain';
+  if (/^(?:cash|money|banknote|banknotes|dollar|dollars)[-_.]/.test(name) || labels.some(label => ['cash', 'money', 'banknote', 'banknotes', 'dollar', 'dollars'].includes(label))) return 'cash';
+  if (/^(?:activity(?:[-_]?points?)?|action[-_]?points?|ap)[-_.]/.test(name) || labels.some(label => ['activity', 'activitypoint', 'activitypoints', 'actionpoints', 'ap'].includes(label))) return 'activity';
+  if (/^(?:gold|honor|honour|time|clock|level|respect|attribute|stamina)[-_.]/.test(name) ||
+      labels.some(label => /^(?:gold|honou?r|time|duration|level|respect|attributepoints|stamina)$/.test(label))) return 'other';
+  return null;
+}
+
+function iconAmount(root, img, kind) {
+  const parse = text => {
+    const t = text.trim().replace(/^\+\s*/, '');
+    if (kind === 'energy') return /^\d[\d,]*(?:\.\d+)?$/.test(t) ? number(t) : NaN;
+    return /^(?:\d+|\d{1,3}(?:[,.\s]\d{3})+)$/.test(t) ? Number(t.replace(/[,.\s]/g, '')) : NaN;
+  };
   for (let el = img?.parentElement; el && el !== root; el = el.parentElement) {
-    if (el.querySelectorAll('img[src*="/assets/energy-"],img[src*="/assets/brain-"]').length > 1) break;
-    const text = el.textContent.trim();
-    if (numeric.test(text)) return number(text);
-    const values = [...el.querySelectorAll('*')]
-      .filter(p => !p.children.length && numeric.test(p.textContent.trim()));
-    if (values.length === 1) return number(values[0].textContent);
+    // Never read a number from a different icon's row.
+    if (el.querySelectorAll('img').length > 1) break;
+    const n = parse(el.textContent);
+    if (Number.isFinite(n)) return n;
+    const values = [...el.querySelectorAll('*')].filter(p => !p.children.length)
+      .map(p => parse(p.textContent)).filter(Number.isFinite);
+    if (values.length === 1) return values[0];
     if (values.length > 1) break;
   }
   return NaN;
+}
+
+function value(root, kind) {
+  const icons = [...root.querySelectorAll('img')];
+  const named = icons.filter(img => iconKind(img) === kind);
+  const amounts = named.map(img => iconAmount(root, img, kind)).filter(Number.isFinite);
+  if (amounts.length === 1) return amounts[0];
+  if (kind === 'energy' || kind === 'brain') {
+    const img = root.querySelector(`img[src*="/assets/${kind}-"]`);
+    const numeric = /^\d[\d,]*(?:\.\d+)?$/;
+    for (let el = img?.parentElement; el && el !== root; el = el.parentElement) {
+      if (el.querySelectorAll('img[src*="/assets/energy-"],img[src*="/assets/brain-"]').length > 1) break;
+      const text = el.textContent.trim();
+      if (numeric.test(text)) return number(text);
+      const values = [...el.querySelectorAll('*')].filter(p => !p.children.length && numeric.test(p.textContent.trim()));
+      if (values.length === 1) return number(values[0].textContent);
+      if (values.length > 1) break;
+    }
+  }
+  if (named.length || !['cash', 'activity'].includes(kind)) return NaN;
+
+  // Recognize the game's XP / Cash / Activity reward rows even when
+  // the second or third image has no semantic asset name or alt text.
+  // Do not guess when the row order or the group is ambiguous.
+  const brain = icons.filter(img => iconKind(img) === 'brain');
+  if (brain.length !== 1) return NaN;
+  for (let group = brain[0].parentElement; group; group = group.parentElement) {
+    const rows = [...group.querySelectorAll('img')].map(img => ({img, kind: iconKind(img), amount: iconAmount(root, img, iconKind(img))}))
+      .filter(row => Number.isFinite(row.amount) && row.kind !== 'energy');
+    if (rows.length === 3 && rows[0].img === brain[0] &&
+        [null, 'cash'].includes(rows[1].kind) && [null, 'activity'].includes(rows[2].kind)) {
+      return rows[kind === 'cash' ? 1 : 2].amount;
+    }
+    if (rows.length > 3 || group === root) break;
+  }
+  return NaN;
+}
+
+function missionReady(npc, mode = optimization) {
+  const mission = missions.get(key(npc));
+  return mission && Number.isFinite(mission.energy) && mission.energy > 0 && Number.isFinite(mission[mode]) && mission[mode] >= 0;
 }
 
 function popupOwner(npc, popup) {
@@ -151,7 +263,7 @@ function popupOwner(npc, popup) {
   return false;
 }
 
-function read(npc, popup) {
+function read(npc, popup, mode = optimization) {
   const name = popup.querySelector('p')?.textContent.trim() || '';
   const expected = normalize(key(npc).slice(6));
   const matchesName = expected && [name, ...[...popup.querySelectorAll('p,span')]
@@ -160,8 +272,20 @@ function read(npc, popup) {
   const energy = value(popup, 'energy');
   const xp = value(popup, 'brain');
   if (!Number.isFinite(energy) || energy <= 0 || !Number.isFinite(xp) || xp < 0) return false;
-  missions.set(key(npc), {name: name || key(npc).slice(6), energy, xp, ratio: xp / energy});
-  return true;
+  const cash = value(popup, 'cash');
+  const activity = value(popup, 'activity');
+  storeMission(npc, {name: name || key(npc).slice(6), energy, xp, cash, activity});
+  return missionReady(npc, mode);
+}
+
+function storeMission(npc, info) {
+  const previous = missions.get(key(npc));
+  const same = previous && previous.energy === info.energy && previous.xp === info.xp;
+  const result = {...info};
+  for (const mode of ['cash', 'activity']) {
+    if (!Number.isFinite(result[mode]) && same) result[mode] = previous[mode];
+  }
+  missions.set(key(npc), result);
 }
 
 function mouse(el, type) {
@@ -188,13 +312,13 @@ async function hoverRead(npc, readValue, valid) {
       if (!valid()) return null;
       const result = readValue();
       if (result) return result;
-      if (i >= (document.hidden ? 24 : 12)) return null;
+      if (i >= (inBackground() ? 24 : 12)) return null;
       if (i === 3) mouse(npc, 'mouseenter');
       if (i === 7) {
         pointer = true;
         for (const type of ['pointerover', 'pointerenter', 'pointermove']) mouse(npc, type);
       }
-      await wait(document.hidden ? 350 : 150);
+      await wait(inBackground() ? 350 : 150);
     }
   } finally {
     if (pointer) {
@@ -233,7 +357,7 @@ function npcPoint(npc) {
   };
 }
 
-async function openNpc(npc, id) {
+async function openNpc(npc, id, check = () => active(id)) {
   const point = npcPoint(npc);
   function send(type, buttons = 0) {
     const pointer = type.startsWith('pointer');
@@ -251,14 +375,15 @@ async function openNpc(npc, id) {
 
   for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointermove', 'mousemove']) send(type);
   await wait(180);
-  active(id);
-  await closeFamilyWar(id);
-  active(id);
+  check();
+  if (id != null) await closeFamilyWar(id);
+  check();
   if (!npc.isConnected || !mapReady()) throw new Error('NPC is no longer available.');
   send('pointerdown', 1);
   send('mousedown', 1);
   send('pointerup');
   send('mouseup');
+  check();
   if (npc.isConnected && mapReady()) send('click');
 }
 
@@ -266,49 +391,191 @@ function reset(delay) {
   revision++;
   missions.clear();
   scanAt = Date.now() + delay;
-  document.querySelectorAll(`.${BEST}`).forEach(el => el.classList.remove(BEST));
+  clearHighlights();
 }
 
 function energyAvailable() {
   return number(textOf(document.body).match(/\bEnergy\s*:\s*([\d,]+(?:\.\d+)?)/i)?.[1]);
 }
 
-function bestNpc(list, available) {
-  if (!list.length || !list.every(npc => missions.has(key(npc)))) return null;
-  return list.filter(npc => missions.get(key(npc)).energy <= available)
-    .sort((a, b) => missions.get(key(b)).ratio - missions.get(key(a)).ratio)[0] || null;
+function bestNpc(list, mode = optimization) {
+  if (!list.length || !list.every(npc => missionReady(npc, mode))) return null;
+  const ratio = npc => {
+    const mission = missions.get(key(npc));
+    return mission[mode] / mission.energy;
+  };
+  return [...list].sort((a, b) => ratio(b) - ratio(a))[0];
+}
+
+function clearHighlights() {
+  document.querySelectorAll(BEST_SELECTOR).forEach(el => el.classList.remove(...Object.values(BEST)));
 }
 
 function highlight(list) {
-  const available = energyAvailable();
-  const best = bestNpc(list, Number.isFinite(available) ? available : Infinity) ||
-    (!running ? bestNpc(list, Infinity) : null);
-  list.forEach(npc => npc.classList.toggle(BEST, npc === best));
+  const best = bestNpc(list);
+  document.querySelectorAll(BEST_SELECTOR).forEach(el => {
+    if (el !== best) el.classList.remove(...Object.values(BEST));
+  });
+  for (const npc of list) {
+    for (const [mode, name] of Object.entries(BEST)) {
+      npc.classList.toggle(name, npc === best && optimization === mode);
+    }
+  }
+}
+
+function setOptimization(mode) {
+  if (!Object.hasOwn(MODES, mode) || mode === optimization) return;
+  optimization = mode;
+  clearHighlights();
+  if (!running) {
+    idleScanStatus = `Reading ${MODES[mode]} missions...`;
+    scanAt = Date.now();
+  }
+  if (mapReady()) highlight(npcs());
+}
+
+function checkScan(token, id) {
+  if (token !== revision || !onPage()) throw new Error('Scan interrupted.');
+  if (id != null) active(id);
+  else if (running) throw new Error('Scan interrupted.');
+}
+
+async function scanUntil(check, test, timeout) {
+  const end = uiNow() + timeout;
+  while (true) {
+    check();
+    const result = test();
+    if (result) return result;
+    if (uiNow() >= end) return null;
+    await waitForChange();
+  }
+}
+
+// A hover tooltip may only contain XP and energy. Read the full pre-start
+// mission panel when a selected reward is missing, without starting a mission.
+async function readMissionPanel(npc, mode, token, id) {
+  const check = () => checkScan(token, id);
+  readingPanel = true;
+  try {
+    check();
+    if (!mapReady()) return false;
+    try { await openNpc(npc, id, check); }
+    finally { mouse(npc, 'mouseout'); mouse(npc, 'mouseleave'); }
+    const start = await scanUntil(check, () => frontButton('Start') || button('Start'), 8000);
+    if (!start) return false;
+    const details = await scanUntil(check, () => missionDetails(start, mode), 5000);
+    if (details) {
+      const previous = missions.get(key(npc));
+      storeMission(npc, {...details, name: previous?.name || key(npc).slice(6)});
+    }
+    // Never press Start or cancel an already-running mission during a scan.
+    // Only close a pre-start panel that still contains this Start control.
+    const close = await scanUntil(check, () => {
+      if (!start.isConnected || !visible(start)) return null;
+      for (let panel = start.parentElement; panel && panel !== document.body; panel = panel.parentElement) {
+        if (panel.querySelector(NPC) || /\bEnergy\s*:/i.test(textOf(panel))) break;
+        for (const label of ['Close', 'Back', 'Cancel']) {
+          const control = frontButton(label, panel);
+          if (control) return control;
+        }
+      }
+      return null;
+    }, 3000);
+    if (!close) throw new Error('Close the mission preview manually; no safe Close button was found.');
+    check();
+    close.click();
+    if (!await scanUntil(check, mapReady, 8000)) throw new Error('Mission preview did not close.');
+    return !!details;
+  } finally {
+    readingPanel = false;
+  }
+}
+
+// Read the actual bartender panel while Auto Missions is off, too. This is
+// strictly a read-only check; it never invokes drinkOffer or a buy button.
+async function checkIdleDrinks(token) {
+  const check = () => checkScan(token, null);
+  const force = refreshDrinksRequested;
+  refreshDrinksRequested = false;
+  nextDailyCheckAt = Date.now() + 10000;
+  const npc = await findRefillNpc(() => {
+    check();
+    if (!mapReady() || document.hidden) throw new Error('Scan interrupted.');
+  });
+  check();
+  if (!npc) return false;
+  if (dailyDrinks !== null && (!paidLimitReached() || (!force && freeDrinks !== null))) return true;
+  readingPanel = true;
+  try {
+    try { await openNpc(npc, null, check); }
+    finally { mouse(npc, 'mouseout'); mouse(npc, 'mouseleave'); }
+    const panel = await scanUntil(check, drinkPanel, 8000);
+    if (!panel) return false;
+    const snapshot = await scanUntil(check, () => {
+      const current = drinkPanel();
+      const count = drinksCount(current);
+      if (!count) return null;
+      const free = panelFreeDrinks(current);
+      if (count.used >= DRINK_LIMIT && free === null) return null;
+      return {...count, free};
+    }, 5000);
+    if (snapshot) rememberDrinks(snapshot, snapshot.free);
+    const close = await scanUntil(check, () => frontButton('Close', drinkPanel() || panel), 3000);
+    if (!close) throw new Error('Close the Drinks panel manually.');
+    check();
+    close.click();
+    if (!await scanUntil(check, mapReady, 8000)) throw new Error('Drinks panel did not close.');
+    return !!snapshot;
+  } finally {
+    readingPanel = false;
+  }
 }
 
 async function scan(list, token) {
   if (scanning) return;
   scanning = true;
+  const id = running ? runId : null;
+  const mode = optimization;
+  const keys = list.map(key);
   document.documentElement.classList.add(SCANNING);
   try {
-    for (const npc of list) {
-      const valid = () => token === revision && npc.isConnected && onPage() &&
-        (running || (!document.hidden && mapReady()));
+    // The popup can request a fresh check at the paid limit, even if auto
+    // refill is disabled or all mission rewards have already been scanned.
+    if (id == null && !dailyScanDone && Date.now() >= nextDailyCheckAt && mapReady() && !document.hidden) {
+      idleScanStatus = 'Checking daily and free drinks...';
+      dailyScanDone = await checkIdleDrinks(token);
+    }
+    for (const name of keys) {
+      const npc = npcs().find(n => key(n) === name);
+      if (!npc) break;
+      const valid = () => token === revision && npc.isConnected && onPage() && mapReady() &&
+        (id != null ? running && runId === id : !running && !document.hidden);
       if (!valid()) break;
-      if (missions.has(key(npc))) continue;
-      if (running) status = `Reading mission ${missions.size + 1}/${list.length}: ${key(npc).slice(6)}...`;
-      await hoverRead(npc, () => popovers(true).some(popup => read(npc, popup)), valid);
-      if (valid()) await wait(100);
+      if (missionReady(npc, mode)) continue;
+      const message = `Reading ${MODES[mode]} mission: ${name.slice(6)}...`;
+      if (id != null) status = message;
+      else idleScanStatus = message;
+      await hoverRead(npc, () => popovers(true).some(popup => read(npc, popup, mode)), valid);
+      if (valid() && mode !== 'xp' && !missionReady(npc, mode)) {
+        await readMissionPanel(npc, mode, token, id);
+      }
+      if (token === revision) await wait(100);
     }
-    if (token === revision) highlight(npcs());
-    if (token === revision && !running && !dailyScanDone && mapReady() && !document.hidden) {
-      dailyScanDone = true;
-      try {
-        await findRefillNpc(() => {
-          if (running || token !== revision || !mapReady() || document.hidden) throw new Error('Scan interrupted.');
-        });
-      } catch {}
+    if (token === revision) {
+      highlight(npcs());
+      if (id == null) {
+        const missing = npcs().filter(npc => !missionReady(npc));
+        idleScanStatus = missing.length ? `Reading ${MODES[optimization]} rewards: ${missing.length} NPC(s) not verified. Retrying...` : '';
+        if (mapReady()) {
+          idleMapReady = true;
+          idleNpcs = npcs();
+          map = idleNpcs.map(key).sort().join('|');
+        }
+      }
     }
+  } catch (error) {
+    if (id != null) throw error;
+    if (token === revision && !running) idleScanStatus = error.message === 'Scan interrupted.' ? '' : error.message;
   } finally {
     for (let i = 0; i < 4 && token === revision && popovers(true).length; i++) await wait(100);
     document.documentElement.classList.remove(SCANNING);
@@ -339,16 +606,20 @@ function mapReady() {
   return npcs().length > 0 && !modal() && !['Start', 'Cancel', 'Okay', 'Skip', 'Complete Now'].some(label => buttons(label).length) && !drinkButtons().length && !drinkPanel() && !missionIntroMarker();
 }
 
-function missionDetails(start) {
+function missionDetails(start, mode = optimization) {
   for (let el = start.parentElement; el && el !== document.body; el = el.parentElement) {
-    if (!el.querySelector('img[src*="/assets/energy-"]') || !el.querySelector('img[src*="/assets/brain-"]')) continue;
+    if (el.querySelector(NPC) || /\bEnergy\s*:/i.test(textOf(el))) break;
+    const icons = [...el.querySelectorAll('img')].map(iconKind);
+    if (!icons.includes('energy') || !icons.includes('brain')) continue;
     const times = [...new Set([...el.querySelectorAll('*')]
       .filter(p => !p.children.length && visible(p) && /^\d{1,3}:\d{2}(?::\d{2})?$/.test(p.textContent.trim()))
       .map(p => p.textContent.trim()))];
     if (times.length !== 1) continue;
     const parts = times[0].split(':').map(Number);
     if (parts.slice(1).some(n => n >= 60)) continue;
-    return {time: times[0], seconds: parts.reduce((sum, n) => sum * 60 + n, 0), energy: value(el, 'energy'), xp: value(el, 'brain')};
+    const details = {time: times[0], seconds: parts.reduce((sum, n) => sum * 60 + n, 0),
+      energy: value(el, 'energy'), xp: value(el, 'brain'), cash: value(el, 'cash'), activity: value(el, 'activity')};
+    if (Number.isFinite(details.energy) && Number.isFinite(details.xp) && Number.isFinite(details[mode])) return details;
   }
   return null;
 }
@@ -367,7 +638,7 @@ async function until(id, check, timeout, message, keepWaitingHidden = false) {
     const result = check();
     if (result) return result;
     if (uiNow() >= end) {
-      if (!keepWaitingHidden || !document.hidden) throw new Error(typeof message === 'function' ? message() : message);
+      if (!keepWaitingHidden || !inBackground()) throw new Error(typeof message === 'function' ? message() : message);
       status = `Background tab: ${typeof message === 'function' ? message() : message} Waiting...`;
       end = uiNow() + timeout;
     }
@@ -379,6 +650,7 @@ function stop(message) {
   running = false;
   runId++;
   status = message;
+  closeBackground?.();
   reset(150);
 }
 
@@ -406,7 +678,7 @@ function frontButton(label, root = document) {
   if (matches.length === 1) return matches[0];
   const unique = inner(candidates);
   // Only a unique semantic control may be used if the hidden tab has no hit-test surface.
-  if (document.hidden && !matches.length && unique.length === 1 && noHitSurface(unique[0])) return unique[0];
+  if (inBackground() && !matches.length && unique.length === 1 && noHitSurface(unique[0])) return unique[0];
   return null;
 }
 
@@ -442,7 +714,7 @@ async function closeFamilyWar(id) {
       return true;
     }
     if (uiNow() >= deadline) {
-      if (!document.hidden) throw new Error('Could not close the Family war notification.');
+      if (!inBackground()) throw new Error('Could not close the Family war notification.');
       deadline = uiNow() + 5000;
     }
     const okay = frontButton('Okay', panel);
@@ -484,7 +756,7 @@ async function escapePolice(id) {
       return clicked;
     }
     if (uiNow() >= deadline) {
-      if (!document.hidden) throw new Error('Could not escape the police encounter.');
+      if (!inBackground()) throw new Error('Could not escape the police encounter.');
       deadline = uiNow() + 10000;
     }
     const escape = !clicked && frontButton('Escape', panel);
@@ -592,7 +864,16 @@ function frontResultButton(label, root = document, allowPlain = false) {
   // Multiple visible layers of the same control can produce different hit targets.
   const controls = resultButtons(label, root, allowPlain).filter(el =>
     enabled(el) && !el.closest(disabled) && inner.length && inner.every(hit => el.contains(hit)));
-  return controls.find(el => !controls.some(other => other !== el && el.contains(other))) || null;
+  const control = controls.find(el => !controls.some(other => other !== el && el.contains(other)));
+  if (control) return control;
+  if (inBackground() && root !== document && !inner.length) {
+    const candidates = resultButtons(label, root, allowPlain).filter(el =>
+      enabled(el) && !el.closest(disabled) &&
+      (el.matches(interactives) || getComputedStyle(el).cursor === 'pointer'));
+    const unique = candidates.filter(el => !candidates.some(other => other !== el && el.contains(other)));
+    if (unique.length === 1 && noHitSurface(unique[0])) return unique[0];
+  }
+  return null;
 }
 
 function missionIntroMarker() {
@@ -690,7 +971,7 @@ async function finishMission(id, track = false, escaped = false) {
     if (currentReward) action = 'reward';
     const previous = el && clicked.get(el);
     const same = previous && previous.action === action;
-    const retry = same && (previous.tries < 3 || (previous.hidden && !document.hidden)) && uiNow() - previous.at >= 2000;
+    const retry = same && (previous.tries < 3 || (previous.hidden && !inBackground())) && uiNow() - previous.at >= 2000;
 
     reason = action === 'intro'
       ? (introClicked ? 'Mission intro: Okay clicked, but the battle did not open.' : 'Mission intro: Okay button not found or not clickable.')
@@ -701,7 +982,7 @@ async function finishMission(id, track = false, escaped = false) {
     if (el && (!same || retry)) {
       if (!same && ++count > 15) throw new Error('Too many result screens. Automation stopped.');
       active(id);
-      clicked.set(el, {action, at: uiNow(), hidden: document.hidden, tries: same && previous.hidden === document.hidden ? previous.tries + 1 : 1});
+      clicked.set(el, {action, at: uiNow(), hidden: inBackground(), tries: same && previous.hidden === inBackground() ? previous.tries + 1 : 1});
       if (action === 'intro') introClicked = true;
       else acted = true;
       readySince = 0;
@@ -723,7 +1004,7 @@ async function finishMission(id, track = false, escaped = false) {
     if (uiNow() >= deadline) {
       // A hidden page may stop rendering its game UI. Keep the current mission
       // and retry detection, without re-starting it or resetting click limits.
-      if (document.hidden) {
+      if (inBackground()) {
         status = 'Background tab: waiting for the mission screen...';
         deadline = uiNow() + 60000;
       } else break;
@@ -769,7 +1050,7 @@ function frontDrinkButton(panel) {
   const matches = inner(valid.filter(hitControl));
   if (matches.length === 1) return matches[0];
   const unique = inner(valid);
-  return document.hidden && !matches.length && unique.length === 1 && noHitSurface(unique[0]) ? unique[0] : null;
+  return inBackground() && !matches.length && unique.length === 1 && noHitSurface(unique[0]) ? unique[0] : null;
 }
 
 function drinkPrice(buy) {
@@ -885,16 +1166,28 @@ function tooltipDrinksCount(popup) {
   return counts.length === 1 ? validDrinks(counts[0]) : null;
 }
 
+const freeCounterObservations = new WeakMap();
 function panelFreeDrinks(panel) {
+  if (!panel) return null;
   const free = freeDrinksCount(panel);
   if (free !== null || hasFreeDrinksLabel(panel)) return free;
   const kinds = drinkButtons(panel).map(drinkKind);
   const count = drinksCount(panel);
-  // Some versions hide the zero counter. A visible free offer is never
-  // interpreted as zero, even if its counter has not loaded yet.
-  if (!kinds.includes('free') && (kinds.includes('paid') ||
-      (count && count.used >= Math.min(count.limit, DRINK_LIMIT)))) return 0;
-  return null;
+  if (!count || kinds.includes('free')) {
+    freeCounterObservations.delete(panel);
+    return null;
+  }
+  // Some game versions omit the zero counter. Wait for a stable, fully
+  // rendered panel before interpreting an omitted counter as zero.
+  if (!kinds.includes('paid') && !(count.used >= Math.min(count.limit, DRINK_LIMIT) &&
+      Number.isFinite(drinkEnergy(panel)) && buttons('Close', panel).length)) return null;
+  const signature = `${count.used}/${count.limit}|${textOf(panel)}|${kinds.join(',')}`;
+  const observation = freeCounterObservations.get(panel);
+  if (!observation || observation.signature !== signature) {
+    freeCounterObservations.set(panel, {signature, since: uiNow()});
+    return null;
+  }
+  return uiNow() - observation.since >= 1000 ? 0 : null;
 }
 
 function rememberDrinks(count, free = null) {
@@ -915,8 +1208,12 @@ function dailyLimitReached() {
 
 function syncDailyDrinks() {
   const panel = drinkPanel();
-  if (panel) rememberDrinks(drinksCount(panel), panelFreeDrinks(panel));
-  else {
+  if (panel) {
+    const count = drinksCount(panel);
+    const free = panelFreeDrinks(panel);
+    rememberDrinks(count, free);
+    if (count && free !== null) dailyScanDone = true;
+  } else {
     const popups = refillPopovers();
     if (popups.length === 1) rememberDrinks(tooltipDrinksCount(popups[0]), freeDrinksCount(popups[0]));
   }
@@ -981,14 +1278,14 @@ function verifiedDrink(panel, offer) {
 async function closeDrinkPanel(id) {
   const panel = drinkPanel();
   if (panel) {
-    const close = await until(id, () => frontButton('Close', drinkPanel() || panel), 3000, 'Close button not found. Close the Drinks panel manually.');
+    const close = await until(id, () => frontButton('Close', drinkPanel() || panel), 3000, 'Close button not found. Close the Drinks panel manually.', true);
     active(id);
     close.click();
   }
   await until(id, mapReady, 15000, 'Return to The Godfather map.', true);
 }
 
-async function refillEnergy(id) {
+async function refillEnergy(id, requiredEnergy) {
   refillEnabled(id);
   status = 'Finding the energy NPC...';
   let npc = null;
@@ -998,7 +1295,7 @@ async function refillEnergy(id) {
     await until(id, mapReady, 15000, 'Waiting for the energy NPC.', true);
     npc = await findRefillNpc(() => refillEnabled(id));
     if (!npc) {
-      if (!document.hidden && ++failures >= 5) throw new Error('Refill Energy NPC not found.');
+      if (!inBackground() && ++failures >= 5) throw new Error('Refill Energy NPC not found.');
       status = 'Energy NPC not found. Retrying...';
       await wait(1000);
     }
@@ -1029,9 +1326,8 @@ async function refillEnergy(id) {
   }
   refillEnabled(id);
   const current = energyAvailable();
-  const minimum = Math.min(...[...missions.values()].map(m => m.energy));
-  if (!Number.isFinite(current) || !Number.isFinite(minimum)) throw new Error('Could not verify current energy. Refill cancelled.');
-  if (current >= minimum) {
+  if (!Number.isFinite(current) || !Number.isFinite(requiredEnergy) || requiredEnergy <= 0) throw new Error('Could not verify required energy. Refill cancelled.');
+  if (current >= requiredEnergy) {
     await closeDrinkPanel(id);
     return;
   }
@@ -1084,6 +1380,11 @@ async function refillEnergy(id) {
   status = 'Energy refilled. Calculating missions...';
 }
 
+function sameNpcKeys(list, current = npcs()) {
+  const names = new Set(current.map(key));
+  return list.length > 0 && list.length === current.length && names.size === current.length && list.every(npc => names.has(key(npc)));
+}
+
 function sameNpcs(list, current = npcs()) {
   return list.length > 0 && list.length === current.length && list.every(npc => current.includes(npc));
 }
@@ -1113,8 +1414,8 @@ async function autoRun(id) {
 
   async function retry(message) {
     active(id);
-    if (!document.hidden && ++failures > 5) throw new Error(message);
-    status = document.hidden ? `Background tab: ${message} Retrying...` : `${message} Retrying (${failures}/5)...`;
+    if (!inBackground() && ++failures > 5) throw new Error(message);
+    status = inBackground() ? `Background tab: ${message} Retrying...` : `${message} Retrying (${failures}/5)...`;
     console.warn('[Mafia XP]', status);
     await wait(1000);
     active(id);
@@ -1141,24 +1442,31 @@ async function autoRun(id) {
             mouse(refillNpc, 'mouseout');
             mouse(refillNpc, 'mouseleave');
           }
-          const panel = await until(id, drinkPanel, 8000, 'Drinks panel not found.', true);
-          rememberDrinks(drinksCount(panel), panelFreeDrinks(panel));
+          await until(id, drinkPanel, 8000, 'Drinks panel not found.', true);
+          const snapshot = await until(id, () => {
+            const panel = drinkPanel();
+            const count = drinksCount(panel);
+            if (!count) return null;
+            const free = panelFreeDrinks(panel);
+            return count.used >= DRINK_LIMIT && free === null ? null : {...count, free};
+          }, 8000, 'Could not verify the free drinks count.', true);
+          rememberDrinks(snapshot, snapshot.free);
           await closeDrinkPanel(id);
         }
-        if (autoRefill && dailyDrinks === null) {
-          await retry('Could not read daily drinks.');
+        if (autoRefill && (dailyDrinks === null || (paidLimitReached() && freeDrinks === null))) {
+          await retry('Could not read daily and free drinks.');
           continue;
         }
         checkedDaily = autoRefill;
       }
       if (autoRefill && dailyLimitReached()) throw new Error('Daily drinks limit reached (10/10).');
-      const list = npcs();
-      if (!mapReady() || !sameNpcs(ready, list)) {
+      let list = npcs();
+      if (!mapReady() || !sameNpcKeys(ready, list)) {
         scanList = [];
         await retry('Mission map changed.');
         continue;
       }
-      if (!sameNpcs(scanList, list)) {
+      if (!sameNpcKeys(scanList, list)) {
         reset(0);
         scanAt = 0;
         scanList = list;
@@ -1174,14 +1482,17 @@ async function autoRun(id) {
         scanList = [];
         continue;
       }
-      if (!mapReady() || !sameNpcs(list)) {
+      if (!mapReady() || !sameNpcKeys(list)) {
         scanList = [];
         await retry('Mission map changed during reading.');
         continue;
       }
-      const missing = list.filter(npc => !missions.has(key(npc)));
+      list = npcs();
+      scanList = list;
+      const mode = optimization;
+      const missing = list.filter(npc => !missionReady(npc, mode));
       if (missing.length) {
-        await retry(`Mission data missing: ${missing.map(npc => key(npc).slice(6)).join(', ')}.`);
+        await retry(`${MODES[mode]} mission data missing: ${missing.map(npc => key(npc).slice(6)).join(', ')}.`);
         continue;
       }
       const available = energyAvailable();
@@ -1189,21 +1500,25 @@ async function autoRun(id) {
         await retry('Could not read current energy.');
         continue;
       }
-      const npc = bestNpc(list, available);
+      const npc = bestNpc(list, mode);
       if (!npc) {
-        if (!autoRefill) throw new Error('Not enough energy.');
+        await retry('Could not determine the best mission.');
+        continue;
+      }
+      const mission = missions.get(key(npc));
+      if (available < mission.energy) {
+        if (!autoRefill) throw new Error(`Not enough energy for ${mission.name} (${mission.energy} required). Enable Auto Refill Energy.`);
         if (refillPending) throw new Error('Previous refill was not verified. No further purchases attempted.');
-        await refillEnergy(id);
+        await refillEnergy(id, mission.energy);
         scanList = [];
         failures = 0;
         continue;
       }
-      const mission = missions.get(key(npc));
       status = `${mission.name}: opening mission...`;
       let start;
       try {
         await openNpc(npc, id);
-        start = await until(id, () => frontButton('Start'), 10000, 'Start button not found.');
+        start = await until(id, () => frontButton('Start'), 10000, 'Start button not found.', true);
       } catch (error) {
         active(id);
         if (mapReady()) {
@@ -1217,10 +1532,10 @@ async function autoRun(id) {
         mouse(npc, 'mouseleave');
       }
       const details = await until(id, () => {
-        const info = missionDetails(start);
-        return info && Number.isFinite(info.energy) && Number.isFinite(info.xp) ? info : null;
+        const info = missionDetails(start, mode);
+        return info && Number.isFinite(info.energy) && Number.isFinite(info.xp) && Number.isFinite(info[mode]) ? info : null;
       }, 5000, 'Could not verify mission duration and values.', true);
-      if (Math.abs(details.energy - mission.energy) > 0.001 || details.xp !== mission.xp) throw new Error('Mission values changed.');
+      if (Math.abs(details.energy - mission.energy) > 0.001 || details.xp !== mission.xp || details[mode] !== mission[mode]) throw new Error('Mission values changed.');
       await until(id, () => enabled(start) && frontButton('Start') === start, 5000, 'Start is disabled.', true);
       const current = energyAvailable();
       if (!Number.isFinite(current) || details.energy > current) throw new Error('Not enough energy or current energy could not be verified.');
@@ -1244,15 +1559,15 @@ async function autoRun(id) {
     }
   } catch (error) {
     if (running && id === runId) {
-      console.warn('[Mafia XP] Automation stopped:', status, error.message, {...stats, dailyDrinks});
+      console.warn('[Mafia XP] Automation stopped:', status, error.message, {...stats, dailyDrinks, background: inBackground(), fallbackFrames});
       stop(error.message);
     }
   }
 }
 
 function tick() {
-  if (running || runTask || document.hidden) return;
-  if (!scanning) syncDailyDrinks();
+  if (running || runTask || document.hidden || scanning) return;
+  syncDailyDrinks();
   if (!mapReady()) {
     idleMapReady = false;
     return;
@@ -1264,12 +1579,13 @@ function tick() {
     idleNpcs = list;
     map = current;
     dailyScanDone = false;
+    nextDailyCheckAt = 0;
     reset(150);
   }
   const open = popovers();
   if (!scanning) {
     for (const popup of open) list.some(npc => read(npc, popup));
-    if (!scanAt && (!dailyScanDone || list.some(npc => !missions.has(key(npc))))) {
+    if (!scanAt && ((!dailyScanDone && Date.now() >= nextDailyCheckAt) || list.some(npc => !missionReady(npc)))) {
       scanAt = Date.now() + 500;
     }
     if (scanAt && Date.now() >= scanAt && !open.length) {
@@ -1281,38 +1597,125 @@ function tick() {
 }
 
 document.addEventListener('pointerover', event => {
-  if (!running && event.isTrusted && scanning && event.target.closest?.(NPC)) reset(150);
+  if (!running && event.isTrusted && scanning && !readingPanel && event.target.closest?.(NPC)) reset(150);
 }, true);
 
 document.addEventListener('click', event => {
   if (!event.isTrusted) return;
   if (running) stop('Manual input detected. Stopped.');
-  else if (onPage() && (event.target.closest?.(NPC) || popovers().length)) reset(1800);
+  else if (onPage() && (readingPanel || event.target.closest?.(NPC) || popovers().length)) {
+    idleScanStatus = '';
+    reset(1800);
+  }
 }, true);
 
+function connectBackground(id) {
+  const port = chrome.runtime.connect({name: 'mafia-xp-background-v10'});
+  let closed = false;
+  let ready = false;
+  let timer;
+  let resolveReady, rejectReady;
+  const connected = new Promise((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(timer);
+    stopClock();
+    if (!ready) rejectReady(new Error('Background session cancelled.'));
+    try { port.disconnect(); } catch {}
+    if (closeBackground === close) closeBackground = null;
+  }
+
+  function fail(message) {
+    if (closed) return;
+    if (!ready) rejectReady(new Error(message));
+    else if (running && id === runId) stop(`Background session ended: ${message}`);
+    close();
+  }
+
+  closeBackground = close;
+  port.onDisconnect.addListener(() => {
+    const error = chrome.runtime.lastError?.message;
+    fail(error || 'Background service disconnected. Reload the extension and game.');
+  });
+  port.onMessage.addListener(message => {
+    if (closed) return;
+    if (message?.type === 'ready' && !ready) {
+      try {
+        startClock();
+        backgroundTab = !!message.background;
+      } catch (error) {
+        fail(error.message);
+        return;
+      }
+      ready = true;
+      clearTimeout(timer);
+      resolveReady();
+    } else if (message?.type === 'pulse' && ready) {
+      pulseClock(message.background);
+    } else if (message?.type === 'error' || message?.type === 'lost') {
+      fail(message.error || 'Background service reported an error.');
+    }
+  });
+  timer = setTimeout(() => fail('Background service did not respond. Reload the extension and game.'), 15000);
+  try { port.postMessage({type: 'start', runId: id}); }
+  catch (error) { fail(error.message); }
+  return connected;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (!['status', 'toggle', 'refillOn', 'refillOff'].includes(message.mafiaXP)) return;
+  if (!['status', 'toggle', 'refillOn', 'refillOff', 'optimization'].includes(message.mafiaXP)) return;
+  if (message.mafiaXP === 'optimization') setOptimization(message.mode);
+  if (message.refreshDrinks && !running && !runTask) {
+    // Check again on opening the popup: new free drinks can be awarded even
+    // after the paid limit was reached earlier in the day.
+    if (dailyDrinks === null || paidLimitReached()) {
+      refreshDrinksRequested = true;
+      dailyScanDone = false;
+      nextDailyCheckAt = 0;
+      if (!scanAt) scanAt = Date.now();
+    }
+  }
   if (message.mafiaXP === 'refillOn') autoRefill = true;
   if (message.mafiaXP === 'refillOff') autoRefill = false;
   if (message.mafiaXP === 'toggle') {
     if (running) stop('Stopped.');
-    else if (!runTask && mapReady()) {
+    else if (!runTask && !readingPanel && mapReady()) {
       if (autoRefill) {
         dailyDrinks = null;
         freeDrinks = null;
       }
       idleMapReady = false;
+      idleScanStatus = '';
       running = true;
       const id = ++runId;
       reset(0);
       status = 'Starting...';
-      runTask = wait(350).then(() => {
-        if (running && id === runId) return autoRun(id);
-      }).finally(() => { runTask = null; tick(); });
+      runTask = (async () => {
+        try {
+          status = 'Enabling background mode...';
+          await connectBackground(id);
+          active(id);
+          await wait(350);
+          active(id);
+          await autoRun(id);
+        } catch (error) {
+          if (running && id === runId) stop(`Background mode: ${error.message}`);
+        } finally {
+          closeBackground?.();
+          runTask = null;
+          tick();
+        }
+      })();
     } else status = 'Return to The Godfather map.';
   }
-  const canStart = !runTask && mapReady();
-  respond({running, canStart, autoRefill, dailyDrinks, freeDrinks, stats: {...stats}, status: running || canStart ? status : status === 'Ready.' ? 'Return to The Godfather map.' : status});
+  const canStart = !runTask && !readingPanel && mapReady();
+  const messageStatus = !running && idleScanStatus ? idleScanStatus : status;
+  respond({protocol: PROTOCOL, running, canStart, autoRefill, optimization, dailyDrinks, freeDrinks, stats: {...stats}, status: running || canStart || readingPanel ? messageStatus : messageStatus === 'Ready.' ? 'Return to The Godfather map.' : messageStatus});
 });
 
 document.addEventListener('visibilitychange', tick);
