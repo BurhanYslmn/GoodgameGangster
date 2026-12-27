@@ -1,28 +1,44 @@
-# Mafia XP Optimizer
+# Mafia XP Optimizer v2.4
 
 ## Türkçe
 
-Mafia Reborn (Goodgame Gangster) için ücretsiz Chrome eklentisi. Görevlerin XP / Enerji oranını hesaplar ve en verimli NPC'yi yeşil renkle işaretler. Otomatik görev yapmaz.
+Mafia Reborn (Goodgame Gangster) için ücretsiz bir Chrome eklentisi. En yüksek XP / Enerji oranına sahip görevi bulur ve NPC'yi yeşil renkle işaretler.
+
+### Özellikler
+
+- **Auto Missions:** En verimli yapılabilir görevi otomatik başlatır ve tamamlar. Stop ile durdurulur.
+- **Auto Refill Energy:** Enerji yetersizse ücretsiz içecek veya 125 Gold karşılığında bir içecek alır. Varsayılan olarak kapalıdır.
+- Günlük içecek limiti 10/10 olduğunda otomatik enerji yenileme açıkken görev sistemi durur.
+- Polis ekranında Escape'e basar; seviye atlama ve Family War bildirimlerini kapatır.
+- Kazanılan para, XP, tamamlanan görevler ve günlük içecek sayısını gösterir.
 
 ### Kurulum
 
-1. `MafiaXP.zip` dosyasını çıkart.
+1. ZIP dosyasını çıkart.
 2. Chrome'da `chrome://extensions/` adresini aç.
 3. Geliştirici modunu etkinleştir.
-4. Paketlenmemiş öğe yükle seçeneğiyle MafiaXP klasörünü seç.
+4. Paketlenmemiş öğe yükle seçeneğiyle `MafiaXP` klasörünü seç.
 5. [The Godfather](https://mafiareborn.com/game/godfather) sayfasını aç veya yenile.
 
 ---
 
 ## English
 
-A free Chrome extension for Mafia Reborn (Goodgame Gangster). It calculates the XP / Energy ratio of missions and highlights the most efficient NPC in green. It does not complete missions automatically.
+A free Chrome extension for Mafia Reborn (Goodgame Gangster). It finds the mission with the highest XP / Energy ratio and highlights its NPC in green.
+
+### Features
+
+- **Auto Missions:** Automatically starts and completes the most efficient affordable mission. Click Stop to end automation.
+- **Auto Refill Energy:** Takes one free drink or buys one for 125 Gold when energy is insufficient. Off by default.
+- Stops automated missions at the daily drink limit (10/10) when auto refill is enabled.
+- Selects Escape on police encounters and dismisses level-up and Family War notifications.
+- Displays cash earned, XP earned, completed missions and daily drink count.
 
 ### Installation
 
-1. Extract `MafiaXP.zip`.
+1. Extract the ZIP file.
 2. Open `chrome://extensions/` in Chrome.
 3. Enable Developer mode.
-4. Click Load unpacked and select the MafiaXP folder.
+4. Click Load unpacked and select the `MafiaXP` folder.
 5. Open or refresh [The Godfather](https://mafiareborn.com/game/godfather) page.
 

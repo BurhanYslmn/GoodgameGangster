@@ -1,12 +1,21 @@
 {
   "manifest_version": 3,
   "name": "Mafia XP Optimizer",
-  "version": "1.1.0",
+  "version": "2.5.0",
+  "action": {
+    "default_popup": "popup.html"
+  },
   "content_scripts": [
     {
-      "matches": ["https://mafiareborn.com/*"],
-      "js": ["content.js"],
-      "css": ["style.css"],
+      "matches": [
+        "https://mafiareborn.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "style.css"
+      ],
       "run_at": "document_idle"
     }
   ]
