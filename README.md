@@ -1,4 +1,4 @@
-# 🎯 Mafia XP Optimizer
+# 🎯 Goodgame Gangster XP/MONEY/ACTIVITY POINT's Optimizer
 
 **v2.9.8 · Google Chrome 118+ · Manifest V3 · Free**
 
@@ -8,7 +8,7 @@
 
 ## Türkçe
 
-**Mafia XP Optimizer**, Mafia Reborn (Goodgame Gangster) için geliştirilmiş ücretsiz bir Chrome eklentisidir. Enerjini daha verimli kullanmanı sağlar, en kazançlı görevleri belirler ve istersen görevleri senin yerine tamamlar.
+**XP Optimizer**, Mafia Reborn (Goodgame Gangster) için geliştirilmiş ücretsiz bir Chrome eklentisidir. Enerjini daha verimli kullanmanı sağlar, en kazançlı görevleri belirler ve istersen görevleri senin yerine tamamlar.
 
 ### ✨ Özellikler
 
@@ -81,7 +81,7 @@ Arka plan modunda Chrome ve oyun sekmesi açık kalmalıdır. Bilgisayarın uyku
 
 ## English
 
-**Mafia XP Optimizer** is a free Chrome extension for Mafia Reborn (Goodgame Gangster). It helps you use energy efficiently, find the most rewarding missions and automatically complete them for you.
+**XP Optimizer** is a free Chrome extension for Mafia Reborn (Goodgame Gangster). It helps you use energy efficiently, find the most rewarding missions and automatically complete them for you.
 
 ### ✨ Features
 
