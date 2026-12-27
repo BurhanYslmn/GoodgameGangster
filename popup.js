@@ -2,6 +2,8 @@ const toggle = document.querySelector('#toggle');
 const on = document.querySelector('#on');
 const off = document.querySelector('#off');
 const status = document.querySelector('#status');
+const drinks = document.querySelector('#drinks');
+const dailyWarning = document.querySelector('#daily-warning');
 let busy = false;
 
 async function update(type = 'status') {
@@ -16,14 +18,21 @@ async function update(type = 'status') {
     on.disabled = off.disabled = false;
     on.setAttribute('aria-pressed', String(state.autoRefill));
     off.setAttribute('aria-pressed', String(!state.autoRefill));
-    document.getElementById('drinks').textContent = `${state.dailyDrinks ?? '—'}/10`;
+    const limitReached = state.dailyDrinks != null && state.dailyDrinks >= 10;
+    drinks.textContent = `${state.dailyDrinks ?? '—'}/10`;
+    drinks.classList.toggle('limit-reached', limitReached);
+    dailyWarning.hidden = !limitReached;
     for (const key of ['cash', 'xp', 'missions']) {
       document.getElementById(key).textContent = (state.stats?.[key] ?? 0).toLocaleString('en-US');
     }
     status.textContent = state.status;
+    status.hidden = limitReached && /^Daily drinks limit reached/i.test(state.status || '');
     if (type === 'toggle' && state.running) window.close();
   } catch {
     toggle.disabled = on.disabled = off.disabled = true;
+    dailyWarning.hidden = true;
+    drinks.classList.toggle('limit-reached', false);
+    status.hidden = false;
     status.textContent = 'Open or refresh The Godfather page.';
   } finally {
     busy = false;
