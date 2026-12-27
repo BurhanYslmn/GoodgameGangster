@@ -221,7 +221,7 @@ function modal() {
 }
 
 function mapReady() {
-  return npcs().length > 0 && !modal() && !['Start', 'Cancel', 'Okay', 'Skip', 'Complete Now'].some(label => buttons(label).length) && !drinkButtons().length && !drinkPanel();
+  return npcs().length > 0 && !modal() && !['Start', 'Cancel', 'Okay', 'Skip', 'Complete Now'].some(label => buttons(label).length) && !drinkButtons().length && !drinkPanel() && !missionIntroMarker();
 }
 
 function missionDetails(start) {
@@ -408,6 +408,46 @@ function resultReward(okay) {
   return null;
 }
 
+function resultButtons(label, root = document, allowPlain = false) {
+  const known = [...root.querySelectorAll(interactives)].filter(el =>
+    visible(el) && (textOf(el) || el.value || '').trim().toLowerCase() === label.toLowerCase());
+  const extra = [...root.querySelectorAll('a,[tabindex],[aria-label],img[alt],div,span,p')].filter(el =>
+    visible(el) && [textOf(el), el.getAttribute('aria-label'), el.getAttribute('alt')]
+      .some(text => text?.trim().toLowerCase() === label.toLowerCase()) &&
+    (allowPlain || el.matches('a[href],[tabindex]') || getComputedStyle(el).cursor === 'pointer') &&
+    !known.some(other => other.contains(el)));
+  return [...known, ...extra];
+}
+
+function frontResultButton(label, root = document, allowPlain = false) {
+  const matches = resultButtons(label, root, allowPlain).filter(el => {
+    if (!enabled(el) || el.closest('[disabled],[aria-disabled="true"],[data-disabled]:not([data-disabled="false"])')) return false;
+    const r = el.getBoundingClientRect();
+    return [0.5, 0.25, 0.75].some(x => {
+      const hit = document.elementFromPoint(r.left + r.width * x, r.top + r.height / 2);
+      return hit && el.contains(hit);
+    });
+  });
+  const inner = matches.filter(el => !matches.some(other => other !== el && el.contains(other)));
+  return inner.length === 1 ? inner[0] : null;
+}
+
+function missionIntroMarker() {
+  const text = /you have almost completed your mission|final showdown/i;
+  if (!text.test(textOf(document.body))) return null;
+  return [...document.querySelectorAll('p,span,div,h1,h2,h3,section,article')].find(el =>
+    visible(el) && text.test(textOf(el)) &&
+    ![...el.children].some(child => visible(child) && text.test(textOf(child)))) || null;
+}
+
+function missionIntroPanel(marker) {
+  for (let panel = marker; panel && panel !== document.body; panel = panel.parentElement) {
+    if (panel.querySelector(NPC) || /\bEnergy\s*:/i.test(textOf(panel))) break;
+    if (resultButtons('Okay', panel, true).length) return panel;
+  }
+  return null;
+}
+
 async function finishMission(id, track = false, escaped = false) {
   let reward = null;
   const clicked = new Map();
@@ -415,6 +455,9 @@ async function finishMission(id, track = false, escaped = false) {
   let readySince = 0;
   let count = 0;
   let acted = escaped;
+  let introClicked = false;
+  let book = null;
+  let reason = 'Mission result screen did not appear.';
   status = 'Waiting for mission result...';
 
   while (Date.now() <= deadline) {
@@ -436,43 +479,64 @@ async function finishMission(id, track = false, escaped = false) {
     }
 
     const level = levelUpPanel();
+    const intro = missionIntroMarker();
     let el = null;
     let action = '';
     if (level) {
-      el = frontButton('Okay', level);
+      el = frontResultButton('Okay', level);
       action = 'level';
-    } else if (!buttons('Start').length && !buttons('Cancel').length) {
-      el = frontButton('Okay');
-      action = 'okay';
-      if (!el) {
-        el = frontButton('Skip');
-        action = 'skip';
+    }
+    if (!el && intro) {
+      const panel = missionIntroPanel(intro);
+      if (panel) book = panel;
+      el = panel ? frontResultButton('Okay', panel, true) : null;
+      action = 'intro';
+    }
+    if (!el && !level && (!intro || introClicked)) {
+      const scoped = !intro && visible(book) ? book : null;
+      const find = label => frontResultButton(label) || (scoped && frontResultButton(label, scoped, true));
+      const okay = find('Okay');
+      const skip = !okay && find('Skip');
+      if (okay || skip) {
+        el = okay || skip;
+        action = okay ? 'okay' : 'skip';
       }
     }
+
+    const currentReward = el && action === 'okay' && !onPolicePage() ? resultReward(el) : null;
+    if (currentReward) action = 'reward';
+
+    reason = intro && action === 'intro'
+      ? (introClicked ? 'Mission intro: Okay clicked, but the battle did not open.' : 'Mission intro: Okay button not found or not clickable.')
+      : el && clicked.get(el) === action ? `Mission ${action}: screen did not change after clicking.`
+      : introClicked && !acted ? 'Mission intro confirmed, but the battle or result screen did not appear.'
+      : acted ? 'Could not return to the map after the mission result.' : 'Mission result: Okay or Skip button not found or not clickable.';
 
     if (el && clicked.get(el) !== action) {
       if (++count > 15) throw new Error('Too many result screens. Automation stopped.');
       active(id);
       clicked.set(el, action);
-      acted = true;
+      if (action === 'intro') introClicked = true;
+      else acted = true;
       readySince = 0;
       status = action === 'level' ? 'Level Up: closing reward screen...' :
+        action === 'intro' ? 'Mission ready: confirming Okay to start the battle...' :
         action === 'skip' ? 'Skipping battle...' : 'Confirming mission result...';
-      if (track && action === 'okay' && !reward && !onPolicePage()) reward = resultReward(el);
+      if (track && !reward && currentReward) reward = currentReward;
       el.click();
       deadline = Date.now() + 30000;
       await wait(500);
       continue;
     }
 
-    if (acted && !level && mapReady()) {
+    if (acted && !level && !intro && !el && mapReady() && !resultButtons('Okay').length && !resultButtons('Skip').length) {
       readySince ||= Date.now();
       if (Date.now() - readySince >= 2000) return reward;
     } else readySince = 0;
 
     await wait(200);
   }
-  throw new Error('Could not finish the mission result screens.');
+  throw new Error(reason);
 }
 
 const REFILL = /^refill energy$/i;
