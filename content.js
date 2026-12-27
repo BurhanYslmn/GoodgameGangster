@@ -746,6 +746,8 @@ async function escapePolice(id) {
   status = 'Police encounter: escaping...';
   let deadline = uiNow() + 10000;
   let clicked = false;
+  let closingLevel = false;
+  let levelClick = null;
   while (true) {
     active(id);
     await closeFamilyWar(id);
@@ -755,6 +757,35 @@ async function escapePolice(id) {
       status = previous;
       return clicked;
     }
+
+    const level = levelUpPanel();
+    if (level) {
+      if (!closingLevel) {
+        closingLevel = true;
+        status = 'Level Up: closing reward screen...';
+        deadline = uiNow() + 60000;
+      }
+      if (uiNow() >= deadline) {
+        if (!inBackground()) throw new Error('Could not close the Level Up reward screen.');
+        deadline = uiNow() + 60000;
+      }
+      const okay = frontResultButton('Okay', level, true);
+      const same = levelClick?.el === okay;
+      const retry = same && (levelClick.tries < 3 || (levelClick.hidden && !inBackground())) && uiNow() - levelClick.at >= 2000;
+      if (okay && (!same || retry)) {
+        levelClick = {el: okay, at: uiNow(), hidden: inBackground(), tries: same && levelClick.hidden === inBackground() ? levelClick.tries + 1 : 1};
+        clickResult(okay, retry);
+      }
+      await waitForChange();
+      continue;
+    }
+    if (closingLevel) {
+      closingLevel = false;
+      levelClick = null;
+      status = 'Police encounter: escaping...';
+      deadline = uiNow() + 10000;
+    }
+
     if (uiNow() >= deadline) {
       if (!inBackground()) throw new Error('Could not escape the police encounter.');
       deadline = uiNow() + 10000;
