@@ -18,10 +18,17 @@ async function update(type = 'status') {
     on.disabled = off.disabled = false;
     on.setAttribute('aria-pressed', String(state.autoRefill));
     off.setAttribute('aria-pressed', String(!state.autoRefill));
-    const limitReached = state.dailyDrinks != null && state.dailyDrinks >= 10;
-    drinks.textContent = `${state.dailyDrinks ?? '—'}/10`;
+    const paidLimit = state.dailyDrinks != null && state.dailyDrinks >= 10;
+    const extra = paidLimit && state.freeDrinks > 0 ? `+${state.freeDrinks}` : '';
+    const limitReached = paidLimit && state.freeDrinks === 0;
+    drinks.textContent = `${state.dailyDrinks ?? '—'}${extra}/10`;
     drinks.classList.toggle('limit-reached', limitReached);
-    dailyWarning.hidden = !limitReached;
+    dailyWarning.hidden = !paidLimit;
+    dailyWarning.classList.toggle('limit-reached', limitReached);
+    dailyWarning.textContent = limitReached
+      ? 'You have reached your daily drinks limit (10/10).'
+      : extra ? `Paid drinks limit reached. ${state.freeDrinks} free drink(s) available.`
+      : 'Paid drinks limit reached. Free drinks not checked yet.';
     for (const key of ['cash', 'xp', 'missions']) {
       document.getElementById(key).textContent = (state.stats?.[key] ?? 0).toLocaleString('en-US');
     }

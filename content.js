@@ -6,7 +6,10 @@ const missions = new Map();
 const stats = {drinks: 0, cash: 0, xp: 0, missions: 0};
 const DRINK_LIMIT = 10;
 let dailyDrinks = null;
+let freeDrinks = null;
 let dailyScanDone = false;
+let idleMapReady = false;
+let idleNpcs = [];
 
 let map = '';
 let scanAt = 0;
@@ -16,9 +19,82 @@ let running = false;
 let autoRefill = false;
 let refillPending = false;
 let runId = 0;
+let runTask = null;
 let status = 'Ready.';
 
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+// UI timeouts must not expire just because Chrome suspended a hidden tab.
+let uiTime = 0;
+let lastUiTick = performance.now();
+let wasHidden = document.hidden;
+function uiNow() {
+  const now = performance.now();
+  const elapsed = Math.max(0, now - lastUiTick);
+  uiTime += wasHidden || document.hidden ? Math.min(elapsed, 250) : elapsed;
+  lastUiTick = now;
+  wasHidden = document.hidden;
+  return uiTime;
+}
+document.addEventListener('visibilitychange', uiNow);
+document.addEventListener('resume', uiNow);
+
+// The extension worker provides short delays when the game tab is hidden.
+// Keep a local timer as a fallback if the worker is unavailable.
+function wait(ms) {
+  return new Promise(resolve => {
+    const end = performance.now() + ms;
+    let done = false;
+    let requested = false;
+    const timer = setTimeout(finish, ms);
+    function finish() {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', request);
+      resolve();
+    }
+    function request() {
+      if (done || requested || !document.hidden || !globalThis.chrome?.runtime?.sendMessage) return;
+      requested = true;
+      try {
+        chrome.runtime.sendMessage({mafiaXPWait: Math.ceil(Math.max(0, end - performance.now()))}, reply => {
+          if (!chrome.runtime.lastError && reply?.ok) finish();
+        });
+      } catch {} // The local timer remains available.
+    }
+    document.addEventListener('visibilitychange', request);
+    request();
+  });
+}
+
+// React to DOM changes rather than depending only on polling timers.
+function waitForChange() {
+  return new Promise(resolve => {
+    const started = performance.now();
+    let done = false;
+    let waking = false;
+    const observer = new MutationObserver(wake);
+    function finish() {
+      if (done) return;
+      done = true;
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', wake);
+      document.removeEventListener('resume', wake);
+      resolve();
+    }
+    function wake() {
+      if (done || waking) return;
+      waking = true;
+      const remaining = 75 - (performance.now() - started);
+      if (remaining <= 0) finish();
+      else wait(remaining).then(finish);
+    }
+    observer.observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
+    document.addEventListener('visibilitychange', wake);
+    document.addEventListener('resume', wake);
+    wait(200).then(finish);
+  });
+}
+
 const key = npc => npc.dataset.tutorial;
 const onPage = () => location.pathname.startsWith('/game/godfather');
 const onPolicePage = () => /^\/game\/police\/?$/.test(location.pathname);
@@ -38,8 +114,9 @@ function npcs() {
 }
 
 function popovers(hidden = false) {
-  return [...document.querySelectorAll(POPOVER)].filter(p =>
-    visible(p, hidden) && p.textContent.includes('Complete mission'));
+  return [...document.querySelectorAll(POPOVER)].filter(p => visible(p, hidden) &&
+    (p.textContent.includes('Complete mission') ||
+      (p.querySelector('img[src*="/assets/energy-"]') && p.querySelector('img[src*="/assets/brain-"]'))));
 }
 
 function number(text) {
@@ -48,34 +125,85 @@ function number(text) {
 
 function value(root, icon) {
   const img = root.querySelector(`img[src*="/assets/${icon}-"]`);
+  const numeric = /^\d[\d,]*(?:\.\d+)?$/;
   for (let el = img?.parentElement; el && el !== root; el = el.parentElement) {
+    if (el.querySelectorAll('img[src*="/assets/energy-"],img[src*="/assets/brain-"]').length > 1) break;
+    const text = el.textContent.trim();
+    if (numeric.test(text)) return number(text);
     const values = [...el.querySelectorAll('*')]
-      .filter(p => !p.children.length && /^\d[\d,]*(?:\.\d+)?$/.test(p.textContent.trim()));
+      .filter(p => !p.children.length && numeric.test(p.textContent.trim()));
     if (values.length === 1) return number(values[0].textContent);
     if (values.length > 1) break;
   }
   return NaN;
 }
 
+function popupOwner(npc, popup) {
+  const owner = popup.getAttribute('aria-labelledby');
+  if (owner && owner === npc.id) return true;
+  const wrapper = owner && document.getElementById(owner);
+  if (wrapper && wrapper.contains(npc) && wrapper.querySelectorAll(NPC).length <= 1) return true;
+  for (let el = npc; el && el !== document.body; el = el.parentElement) {
+    if (popup.id && (el.getAttribute('aria-controls') || '').split(/\s+/).includes(popup.id) &&
+        el.querySelectorAll(NPC).length <= 1) return true;
+    if (el.querySelectorAll(NPC).length > 1) break;
+  }
+  return false;
+}
+
 function read(npc, popup) {
   const name = popup.querySelector('p')?.textContent.trim() || '';
-  if (popup.getAttribute('aria-labelledby') !== npc.id &&
-      normalize(name) !== normalize(key(npc).slice(6))) return false;
+  const expected = normalize(key(npc).slice(6));
+  const matchesName = expected && [name, ...[...popup.querySelectorAll('p,span')]
+    .filter(el => !el.children.length).map(el => el.textContent.trim())].some(text => normalize(text) === expected);
+  if (!popupOwner(npc, popup) && !matchesName) return false;
   const energy = value(popup, 'energy');
   const xp = value(popup, 'brain');
   if (!Number.isFinite(energy) || energy <= 0 || !Number.isFinite(xp) || xp < 0) return false;
-  missions.set(key(npc), {name, energy, xp, ratio: xp / energy});
+  missions.set(key(npc), {name: name || key(npc).slice(6), energy, xp, ratio: xp / energy});
   return true;
 }
 
-function mouse(npc, type) {
-  const r = npc.getBoundingClientRect();
-  npc.dispatchEvent(new MouseEvent(type, {
-    bubbles: type === 'mouseover' || type === 'mouseout',
-    view: window,
+function mouse(el, type) {
+  const r = el.getBoundingClientRect();
+  const pointer = type.startsWith('pointer');
+  const options = {
+    bubbles: /(?:over|out|move)$/.test(type), view: window,
     clientX: Math.round(r.left + r.width / 2),
     clientY: Math.round(r.top + r.height / 2)
-  }));
+  };
+  el.dispatchEvent(pointer ? new PointerEvent(type, {
+    ...options, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: -1
+  }) : new MouseEvent(type, options));
+}
+
+// Count completed checks rather than wall-clock time. In a hidden tab a
+// single game timer can be delayed by many seconds before a tooltip appears.
+async function hoverRead(npc, readValue, valid) {
+  if (!valid()) return null;
+  mouse(npc, 'mouseover');
+  let pointer = false;
+  try {
+    for (let i = 0; ; i++) {
+      if (!valid()) return null;
+      const result = readValue();
+      if (result) return result;
+      if (i >= (document.hidden ? 24 : 12)) return null;
+      if (i === 3) mouse(npc, 'mouseenter');
+      if (i === 7) {
+        pointer = true;
+        for (const type of ['pointerover', 'pointerenter', 'pointermove']) mouse(npc, type);
+      }
+      await wait(document.hidden ? 350 : 150);
+    }
+  } finally {
+    if (pointer) {
+      mouse(npc, 'pointerout');
+      mouse(npc, 'pointerleave');
+    }
+    mouse(npc, 'mouseout');
+    mouse(npc, 'mouseleave');
+  }
 }
 
 function npcPoint(npc) {
@@ -142,7 +270,7 @@ function reset(delay) {
 }
 
 function energyAvailable() {
-  return number(document.body.innerText.match(/\bEnergy\s*:\s*([\d,]+(?:\.\d+)?)/i)?.[1]);
+  return number(textOf(document.body).match(/\bEnergy\s*:\s*([\d,]+(?:\.\d+)?)/i)?.[1]);
 }
 
 function bestNpc(list, available) {
@@ -153,57 +281,44 @@ function bestNpc(list, available) {
 
 function highlight(list) {
   const available = energyAvailable();
-  const best = bestNpc(list, Number.isFinite(available) ? available : Infinity);
+  const best = bestNpc(list, Number.isFinite(available) ? available : Infinity) ||
+    (!running ? bestNpc(list, Infinity) : null);
   list.forEach(npc => npc.classList.toggle(BEST, npc === best));
 }
 
 async function scan(list, token) {
+  if (scanning) return;
   scanning = true;
   document.documentElement.classList.add(SCANNING);
   try {
     for (const npc of list) {
-      if (token !== revision || !npc.isConnected || !onPage()) break;
-      mouse(npc, 'mouseover');
-      try {
-        const start = performance.now();
-        let fallback = false;
-        while (token === revision && npc.isConnected && onPage() && performance.now() - start < 1500) {
-          if (popovers(true).some(popup => read(npc, popup))) break;
-          if (!fallback && performance.now() - start >= 250) {
-            mouse(npc, 'mouseenter');
-            fallback = true;
-          }
-          await wait(25);
-        }
-      } finally {
-        if (!(token !== revision && npc.matches(':hover'))) {
-          mouse(npc, 'mouseout');
-          mouse(npc, 'mouseleave');
-        }
-      }
-      if (token !== revision) break;
-      if (npc !== list.at(-1)) await wait(60);
+      const valid = () => token === revision && npc.isConnected && onPage() &&
+        (running || (!document.hidden && mapReady()));
+      if (!valid()) break;
+      if (missions.has(key(npc))) continue;
+      if (running) status = `Reading mission ${missions.size + 1}/${list.length}: ${key(npc).slice(6)}...`;
+      await hoverRead(npc, () => popovers(true).some(popup => read(npc, popup)), valid);
+      if (valid()) await wait(100);
     }
     if (token === revision) highlight(npcs());
     if (token === revision && !running && !dailyScanDone && mapReady() && !document.hidden) {
       dailyScanDone = true;
       try {
         await findRefillNpc(() => {
-          if (running || token !== revision || !mapReady()) throw new Error('Scan interrupted.');
+          if (running || token !== revision || !mapReady() || document.hidden) throw new Error('Scan interrupted.');
         });
       } catch {}
     }
   } finally {
-    const end = performance.now() + 400;
-    while (token === revision && popovers(true).length && performance.now() < end) await wait(25);
+    for (let i = 0; i < 4 && token === revision && popovers(true).length; i++) await wait(100);
     document.documentElement.classList.remove(SCANNING);
     scanning = false;
   }
 }
 
 function buttons(label, root = document) {
-  return [...root.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],.clickable')]
-    .filter(el => visible(el) && (el.innerText || el.value || '').trim().replace(/\s+/g, ' ').toLowerCase() === label.toLowerCase());
+  return [...root.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],.clickable,.mantine-Button-root')]
+    .filter(el => visible(el) && [textOf(el), el.value, el.getAttribute('aria-label')].some(text => typeof text === 'string' && text.trim().toLowerCase() === label.toLowerCase()));
 }
 
 function button(label) {
@@ -242,18 +357,22 @@ function active(id) {
   if (!running || id !== runId) throw new Error('Stopped.');
 }
 
-async function until(id, check, timeout, message) {
-  let end = Date.now() + timeout;
-  while (Date.now() <= end) {
+async function until(id, check, timeout, message, keepWaitingHidden = false) {
+  let end = uiNow() + timeout;
+  while (true) {
     active(id);
-    const before = Date.now();
-    if (await closeFamilyWar(id)) end += Date.now() - before;
+    const before = uiNow();
+    if (await closeFamilyWar(id)) end += uiNow() - before;
     active(id);
     const result = check();
     if (result) return result;
-    await wait(200);
+    if (uiNow() >= end) {
+      if (!keepWaitingHidden || !document.hidden) throw new Error(typeof message === 'function' ? message() : message);
+      status = `Background tab: ${typeof message === 'function' ? message() : message} Waiting...`;
+      end = uiNow() + timeout;
+    }
+    await waitForChange();
   }
-  throw new Error(typeof message === 'function' ? message() : message);
 }
 
 function stop(message) {
@@ -263,16 +382,32 @@ function stop(message) {
   reset(150);
 }
 
-function frontButton(label, root = document) {
-  const matches = buttons(label, root).filter(el => {
-    if (!enabled(el)) return false;
-    const r = el.getBoundingClientRect();
-    const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+function hitControl(el) {
+  const r = el.getBoundingClientRect();
+  return [[.5,.5],[.25,.5],[.75,.5]].some(([x,y]) => {
+    const hit = document.elementFromPoint(r.left + r.width*x, r.top + r.height*y);
     return hit && (hit === el || el.contains(hit));
   });
-  // If nested interactive elements share the same label, use the inner one.
-  const inner = matches.filter(el => !matches.some(other => other !== el && el.contains(other)));
-  return inner.length === 1 ? inner[0] : null;
+}
+
+function noHitSurface(el) {
+  const r = el.getBoundingClientRect();
+  return [[.5,.5],[.25,.5],[.75,.5]].every(([x,y]) => {
+    const hit = document.elementFromPoint(r.left + r.width*x, r.top + r.height*y);
+    return !hit || hit === document.body || hit === document.documentElement;
+  });
+}
+
+function frontButton(label, root = document) {
+  const candidates = buttons(label, root).filter(el => enabled(el) &&
+    !el.closest('[disabled],[aria-disabled="true"],[data-disabled]:not([data-disabled="false"])'));
+  const inner = matches => matches.filter(el => !matches.some(other => other !== el && el.contains(other)));
+  const matches = inner(candidates.filter(hitControl));
+  if (matches.length === 1) return matches[0];
+  const unique = inner(candidates);
+  // Only a unique semantic control may be used if the hidden tab has no hit-test surface.
+  if (document.hidden && !matches.length && unique.length === 1 && noHitSurface(unique[0])) return unique[0];
+  return null;
 }
 
 function familyWarPanel() {
@@ -297,14 +432,18 @@ async function closeFamilyWar(id) {
   if (!panel) return false;
   const previous = status;
   status = 'Closing Family war notification...';
-  const deadline = Date.now() + 5000;
+  let deadline = uiNow() + 5000;
   const clicked = new Set();
-  while (Date.now() <= deadline) {
+  while (true) {
     active(id);
     panel = familyWarPanel();
     if (!panel) {
       status = previous;
       return true;
+    }
+    if (uiNow() >= deadline) {
+      if (!document.hidden) throw new Error('Could not close the Family war notification.');
+      deadline = uiNow() + 5000;
     }
     const okay = frontButton('Okay', panel);
     if (okay && !clicked.has(panel) && !clicked.has(okay)) {
@@ -312,9 +451,8 @@ async function closeFamilyWar(id) {
       clicked.add(okay);
       okay.click();
     }
-    await wait(200);
+    await waitForChange();
   }
-  throw new Error('Could not close the Family war notification.');
 }
 
 function policeWarning() {
@@ -334,9 +472,9 @@ async function escapePolice(id) {
   if (!policeWarning()) return false;
   const previous = status;
   status = 'Police encounter: escaping...';
-  const deadline = Date.now() + 10000;
+  let deadline = uiNow() + 10000;
   let clicked = false;
-  while (Date.now() <= deadline) {
+  while (true) {
     active(id);
     await closeFamilyWar(id);
     active(id);
@@ -345,14 +483,17 @@ async function escapePolice(id) {
       status = previous;
       return clicked;
     }
+    if (uiNow() >= deadline) {
+      if (!document.hidden) throw new Error('Could not escape the police encounter.');
+      deadline = uiNow() + 10000;
+    }
     const escape = !clicked && frontButton('Escape', panel);
     if (escape) {
       clicked = true;
       escape.click();
     }
-    await wait(200);
+    await waitForChange();
   }
-  throw new Error('Could not escape the police encounter.');
 }
 
 async function waitForMission(id, finish) {
@@ -361,7 +502,8 @@ async function waitForMission(id, finish) {
     active(id);
     await closeFamilyWar(id);
     if (await escapePolice(id)) escaped = true;
-    await wait(Math.max(0, Math.min(250, finish - Date.now())));
+    if (missionIntroMarker()) break;
+    await waitForChange();
   }
   active(id);
   await closeFamilyWar(id);
@@ -425,6 +567,8 @@ function resultButtons(label, root = document, allowPlain = false) {
 }
 
 function frontResultButton(label, root = document, allowPlain = false) {
+  const semantic = frontButton(label, root);
+  if (semantic) return semantic;
   const disabled = ':disabled,[disabled],[aria-disabled="true"],[data-disabled]:not([data-disabled="false"])';
   const matches = new Set();
   for (const el of resultButtons(label, root, allowPlain)) {
@@ -488,7 +632,7 @@ function clickResult(el, retry) {
 async function finishMission(id, track = false, escaped = false) {
   let reward = null;
   const clicked = new Map();
-  let deadline = Date.now() + 60000;
+  let deadline = uiNow() + 60000;
   let readySince = 0;
   let count = 0;
   let acted = escaped;
@@ -497,18 +641,18 @@ async function finishMission(id, track = false, escaped = false) {
   let reason = 'Mission result screen did not appear.';
   status = 'Waiting for mission result...';
 
-  while (Date.now() <= deadline) {
+  while (true) {
     active(id);
     if (await closeFamilyWar(id)) {
       readySince = 0;
-      deadline = Date.now() + 60000;
+      deadline = uiNow() + 60000;
       continue;
     }
     if (await escapePolice(id)) {
       if (++count > 15) throw new Error('Too many result screens. Automation stopped.');
       acted = true;
       readySince = 0;
-      deadline = Date.now() + 60000;
+      deadline = uiNow() + 60000;
       continue;
     }
     for (const el of clicked.keys()) {
@@ -546,7 +690,7 @@ async function finishMission(id, track = false, escaped = false) {
     if (currentReward) action = 'reward';
     const previous = el && clicked.get(el);
     const same = previous && previous.action === action;
-    const retry = same && previous.tries < 3 && Date.now() - previous.at >= 2000;
+    const retry = same && (previous.tries < 3 || (previous.hidden && !document.hidden)) && uiNow() - previous.at >= 2000;
 
     reason = action === 'intro'
       ? (introClicked ? 'Mission intro: Okay clicked, but the battle did not open.' : 'Mission intro: Okay button not found or not clickable.')
@@ -555,9 +699,9 @@ async function finishMission(id, track = false, escaped = false) {
       : acted ? 'Could not return to the map after the mission result.' : 'Mission result: Okay or Skip button not found or not clickable.';
 
     if (el && (!same || retry)) {
-      if (++count > 15) throw new Error('Too many result screens. Automation stopped.');
+      if (!same && ++count > 15) throw new Error('Too many result screens. Automation stopped.');
       active(id);
-      clicked.set(el, {action, at: Date.now(), tries: same ? previous.tries + 1 : 1});
+      clicked.set(el, {action, at: uiNow(), hidden: document.hidden, tries: same && previous.hidden === document.hidden ? previous.tries + 1 : 1});
       if (action === 'intro') introClicked = true;
       else acted = true;
       readySince = 0;
@@ -566,17 +710,25 @@ async function finishMission(id, track = false, escaped = false) {
         action === 'skip' ? 'Skipping battle...' : 'Confirming mission result...';
       if (track && !reward && currentReward) reward = currentReward;
       clickResult(el, retry);
-      if (!same) deadline = Date.now() + 60000;
+      if (!same) deadline = uiNow() + 60000;
       await wait(500);
       continue;
     }
 
-    if ((acted || introClicked) && !level && !intro && !el && mapReady() && !resultButtons('Okay', document, true).length && !resultButtons('Skip', document, true).length) {
-      readySince ||= Date.now();
-      if (Date.now() - readySince >= (acted ? 2500 : 4000)) return reward;
+    if (acted && !level && !intro && !el && mapReady() && !resultButtons('Okay', document, true).length && !resultButtons('Skip', document, true).length) {
+      readySince ||= uiNow();
+      if (uiNow() - readySince >= 2500) return reward;
     } else readySince = 0;
 
-    await wait(200);
+    if (uiNow() >= deadline) {
+      // A hidden page may stop rendering its game UI. Keep the current mission
+      // and retry detection, without re-starting it or resetting click limits.
+      if (document.hidden) {
+        status = 'Background tab: waiting for the mission screen...';
+        deadline = uiNow() + 60000;
+      } else break;
+    }
+    await waitForChange();
   }
   console.warn('[Mafia XP] Mission screen timeout', {
     intro: !!missionIntroMarker(),
@@ -611,16 +763,13 @@ function drinkButtons(root = document) {
 function frontDrinkButton(panel) {
   const candidates = drinkButtons(panel);
   const kind = candidates.some(el => drinkKind(el) === 'free') ? 'free' : 'paid';
-  const matches = candidates.filter(el => drinkKind(el) === kind).filter(el => {
-    if (!enabled(el) || el.closest('[disabled],[aria-disabled="true"],[data-disabled]:not([data-disabled="false"])')) return false;
-    const r = el.getBoundingClientRect();
-    return [0.5, 0.75, 0.25].some(x => {
-      const hit = document.elementFromPoint(r.left + r.width * x, r.top + r.height / 2);
-      return hit && (hit === el || el.contains(hit));
-    });
-  });
-  const inner = matches.filter(el => !matches.some(other => other !== el && el.contains(other)));
-  return inner.length === 1 ? inner[0] : null;
+  const valid = candidates.filter(el => drinkKind(el) === kind && enabled(el) &&
+    !el.closest('[disabled],[aria-disabled="true"],[data-disabled]:not([data-disabled="false"])'));
+  const inner = matches => matches.filter(el => !matches.some(other => other !== el && el.contains(other)));
+  const matches = inner(valid.filter(hitControl));
+  if (matches.length === 1) return matches[0];
+  const unique = inner(valid);
+  return document.hidden && !matches.length && unique.length === 1 && noHitSurface(unique[0]) ? unique[0] : null;
 }
 
 function drinkPrice(buy) {
@@ -684,44 +833,29 @@ async function findRefillNpc(check) {
   const candidates = [...document.querySelectorAll('img.clickable,img[aria-haspopup="dialog"],img[data-tutorial],img[src*="/assets/cookie-" i]')]
     .filter(npc => !npc.matches(NPC) && visible(npc) && (priority(npc) || npc.getBoundingClientRect().height >= 60))
     .sort((a, b) => priority(b) - priority(a));
+  const alreadyScanning = document.documentElement.classList.contains(SCANNING);
   document.documentElement.classList.add(SCANNING);
   try {
     for (const npc of candidates) {
       check();
       if (!mapReady() || !visible(npc)) continue;
       const before = new Set(refillPopovers());
-      mouse(npc, 'mouseover');
-      let found = false;
-      try {
-        const start = performance.now();
-        let fallback = false;
-        while (performance.now() - start < 1000) {
-          check();
-          const popup = refillPopovers().find(popup => {
-            const owner = popup.getAttribute('aria-labelledby');
-            return owner ? owner === npc.id || document.getElementById(owner)?.contains(npc) : !before.has(popup);
-          });
-          if (popup) {
-            rememberDrinks(tooltipDrinksCount(popup));
-            found = true;
-            break;
-          }
-          if (!fallback && performance.now() - start >= 250) {
-            mouse(npc, 'mouseenter');
-            fallback = true;
-          }
-          await wait(25);
-        }
-      } finally {
-        mouse(npc, 'mouseout');
-        mouse(npc, 'mouseleave');
-      }
+      const found = await hoverRead(npc, () => {
+        const popup = refillPopovers().find(p =>
+          popupOwner(npc, p) || (!p.getAttribute('aria-labelledby') && !before.has(p)));
+        if (!popup) return false;
+        rememberDrinks(tooltipDrinksCount(popup), freeDrinksCount(popup));
+        return true;
+      }, () => {
+        check();
+        return mapReady() && visible(npc);
+      });
       if (found) return npc;
-      await wait(60);
+      await wait(100);
     }
     return null;
   } finally {
-    document.documentElement.classList.remove(SCANNING);
+    if (!alreadyScanning) document.documentElement.classList.remove(SCANNING);
   }
 }
 
@@ -736,25 +870,55 @@ function drinksCount(panel) {
   return validDrinks(textOf(panel).match(/Drinks\s+today\s*:\s*(\d+)\s*\/\s*(\d+)/i));
 }
 
+function freeDrinksCount(panel) {
+  const match = textOf(panel).match(/\bFree\s+drinks\s*:\s*(\d+)\b/i);
+  const free = match ? Number(match[1]) : null;
+  return Number.isSafeInteger(free) ? free : null;
+}
+
+function hasFreeDrinksLabel(panel) {
+  return /\bFree\s+drinks\s*:/i.test(textOf(panel));
+}
+
 function tooltipDrinksCount(popup) {
   const counts = [...textOf(popup).matchAll(/\b(\d+)\s*\/\s*(\d+)\b/g)];
   return counts.length === 1 ? validDrinks(counts[0]) : null;
 }
 
-function rememberDrinks(count) {
-  if (count) dailyDrinks = count.used;
+function panelFreeDrinks(panel) {
+  const free = freeDrinksCount(panel);
+  if (free !== null || hasFreeDrinksLabel(panel)) return free;
+  const kinds = drinkButtons(panel).map(drinkKind);
+  const count = drinksCount(panel);
+  // Some versions hide the zero counter. A visible free offer is never
+  // interpreted as zero, even if its counter has not loaded yet.
+  if (!kinds.includes('free') && (kinds.includes('paid') ||
+      (count && count.used >= Math.min(count.limit, DRINK_LIMIT)))) return 0;
+  return null;
+}
+
+function rememberDrinks(count, free = null) {
+  if (!count || (running && dailyDrinks !== null && count.used < dailyDrinks)) return;
+  if (dailyDrinks !== count.used) freeDrinks = null;
+  dailyDrinks = count.used;
+  if (free !== null) freeDrinks = free;
+  if (!running && !dailyLimitReached() && /^Daily drinks limit reached/i.test(status)) status = 'Ready.';
+}
+
+function paidLimitReached() {
+  return dailyDrinks !== null && dailyDrinks >= DRINK_LIMIT;
 }
 
 function dailyLimitReached() {
-  return dailyDrinks !== null && dailyDrinks >= DRINK_LIMIT;
+  return paidLimitReached() && freeDrinks === 0;
 }
 
 function syncDailyDrinks() {
   const panel = drinkPanel();
-  if (panel) rememberDrinks(drinksCount(panel));
+  if (panel) rememberDrinks(drinksCount(panel), panelFreeDrinks(panel));
   else {
     const popups = refillPopovers();
-    if (popups.length === 1) rememberDrinks(tooltipDrinksCount(popups[0]));
+    if (popups.length === 1) rememberDrinks(tooltipDrinksCount(popups[0]), freeDrinksCount(popups[0]));
   }
 }
 
@@ -780,18 +944,38 @@ function drinkOffer(panel) {
   if (!panel) return {error: 'Drinks panel not found.'};
   const count = drinksCount(panel);
   if (!count || count.limit <= 0) return {error: 'Could not read the daily drinks limit.'};
-  rememberDrinks(count);
-  if (count.used >= Math.min(count.limit, DRINK_LIMIT)) return {error: 'Daily drinks limit reached.'};
+  if (dailyDrinks !== null && count.used < dailyDrinks) return {error: 'Daily drinks counter has not updated.'};
+  const free = panelFreeDrinks(panel);
+  rememberDrinks(count, free);
+  const capped = count.used >= Math.min(count.limit, DRINK_LIMIT);
+  if (capped && free === 0) return {error: 'Daily drinks limit reached.'};
   if (!drinkButtons(panel).length) return {error: 'Drinks button not found.'};
   const buy = frontDrinkButton(panel);
   if (!buy) return {error: 'Drinks button is disabled or not accessible.'};
   const kind = drinkKind(buy);
+  if (free === null) return {error: 'Could not read Free drinks.'};
+  if (kind === 'free' && free === 0) return {error: 'Free drink counter has not updated.'};
+  if (kind === 'paid' && free > 0) return {error: 'Waiting for the free drink offer.'};
+  if (kind === 'paid' && capped) return {error: 'Daily drinks limit reached.'};
   const price = drinkPrice(buy);
   if (price !== (kind === 'free' ? 0 : 125)) return {error: Number.isFinite(price) ? `Unexpected drink price: ${price} Gold.` : 'Could not read the Drinks price.'};
   const energy = drinkEnergy(panel);
   if (energy !== 20) return {error: Number.isFinite(energy) ? `Unexpected refill amount: ${energy} energy.` : 'Could not read the refill amount.'};
   if ([...panel.querySelectorAll('input[type="number"],input[type="range"],select')].some(el => visible(el) && Number(el.value) !== 1)) return {error: 'Drink quantity is not one.'};
-  return {buy, kind, price, ...count};
+  return {buy, kind, price, free, ...count};
+}
+
+function verifiedDrink(panel, offer) {
+  const count = drinksCount(panel);
+  if (!count || count.limit !== offer.limit) return null;
+  const expected = offer.used + (offer.kind === 'paid' ? 1 : 0);
+  if (count.used > expected) throw new Error('Unexpected drinks count. No further purchases attempted.');
+  if (count.used !== expected) return null;
+  const free = panelFreeDrinks(panel);
+  if (offer.kind === 'paid') return {...count, free};
+  if (free === offer.free - 1) return {...count, free};
+  if (free !== null && free < offer.free - 1) throw new Error('Unexpected free drinks count. No further purchases attempted.');
+  return null;
 }
 
 async function closeDrinkPanel(id) {
@@ -801,16 +985,25 @@ async function closeDrinkPanel(id) {
     active(id);
     close.click();
   }
-  await until(id, mapReady, 30000, 'Return to The Godfather map.');
+  await until(id, mapReady, 15000, 'Return to The Godfather map.', true);
 }
 
 async function refillEnergy(id) {
   refillEnabled(id);
   status = 'Finding the energy NPC...';
-  const npc = await findRefillNpc(() => refillEnabled(id));
-  if (dailyLimitReached()) throw new Error('Daily drinks limit reached (10/10).');
+  let npc = null;
+  let failures = 0;
+  while (!npc) {
+    refillEnabled(id);
+    await until(id, mapReady, 15000, 'Waiting for the energy NPC.', true);
+    npc = await findRefillNpc(() => refillEnabled(id));
+    if (!npc) {
+      if (!document.hidden && ++failures >= 5) throw new Error('Refill Energy NPC not found.');
+      status = 'Energy NPC not found. Retrying...';
+      await wait(1000);
+    }
+  }
   refillEnabled(id);
-  if (!npc) throw new Error('Refill Energy NPC not found.');
   status = 'Opening the energy NPC...';
   try {
     await openNpc(npc, id);
@@ -818,18 +1011,22 @@ async function refillEnergy(id) {
     mouse(npc, 'mouseout');
     mouse(npc, 'mouseleave');
   }
-  await until(id, drinkPanel, 8000, 'Drinks panel not found.');
+  await until(id, drinkPanel, 8000, 'Drinks panel not found.', true);
   let reason = 'Could not read the Drinks offer.';
   const offer = await until(id, () => {
     refillEnabled(id);
     const result = drinkOffer(drinkPanel());
     if (result.error) {
       reason = status = result.error;
-      if (reason === 'Daily drinks limit reached.') throw new Error(reason);
+      if (reason === 'Daily drinks limit reached.') return 'limit';
       return null;
     }
     return result;
-  }, 4500, () => reason);
+  }, 10000, () => reason, true);
+  if (offer === 'limit') {
+    await closeDrinkPanel(id);
+    throw new Error('Daily drinks limit reached (10/10).');
+  }
   refillEnabled(id);
   const current = energyAvailable();
   const minimum = Math.min(...[...missions.values()].map(m => m.energy));
@@ -839,20 +1036,42 @@ async function refillEnergy(id) {
     return;
   }
   const latest = drinkOffer(drinkPanel());
-  if (latest.error || latest.buy !== offer.buy || latest.kind !== offer.kind || latest.price !== offer.price || latest.used !== offer.used || latest.limit !== offer.limit) throw new Error('Refill offer changed.');
+  if (latest.error || latest.buy !== offer.buy || latest.kind !== offer.kind || latest.price !== offer.price || latest.used !== offer.used || latest.limit !== offer.limit || latest.free !== offer.free) throw new Error('Refill offer changed.');
   refillEnabled(id);
   refillPending = true;
-  status = latest.kind === 'free' ? 'Taking one free drink...' : 'Buying one drink for 125 Gold...';
+  status = latest.kind === 'free' ? `Taking one free drink (${latest.free} available)...` : 'Buying one drink for 125 Gold...';
   latest.buy.click();
-  await until(id, () => {
+  const failure = latest.kind === 'free'
+    ? 'Free drink not verified. Expected one fewer free drink, unchanged daily count and +20 energy.'
+    : 'Refill not verified. No further purchases attempted.';
+  let confirmation = await until(id, () => {
+    const panel = drinkPanel();
+    const after = verifiedDrink(panel, latest);
     const energy = energyAvailable();
-    const after = drinksCount(drinkPanel());
-    if (after && after.used > offer.used + 1) throw new Error('Unexpected drinks count. No further purchases attempted.');
-    return Number.isFinite(energy) && (after ? after.used === offer.used + 1 && energy >= current + 19.99 : energy >= current + 19.99);
-  }, 12000, 'Refill not verified. No further purchases attempted.');
+    if (!Number.isFinite(energy) || energy < current + 19.99) return null;
+    return after || (!panel && mapReady() ? 'map' : null);
+  }, 12000, failure, true);
+  if (confirmation === 'map') {
+    // The panel may close after purchase. A free drink cannot be verified
+    // from the daily counter alone, so reopen the panel without buying again.
+    const refillNpc = await findRefillNpc(() => active(id));
+    if (latest.kind === 'paid' && dailyDrinks === latest.used + 1 && !paidLimitReached()) {
+      confirmation = {used: dailyDrinks, limit: latest.limit, free: freeDrinks};
+    } else {
+      const target = refillNpc || (npc.isConnected && visible(npc) ? npc : null);
+      if (!target) throw new Error(failure);
+      try {
+        await openNpc(target, id);
+      } finally {
+        mouse(target, 'mouseout');
+        mouse(target, 'mouseleave');
+      }
+      confirmation = await until(id, () => verifiedDrink(drinkPanel(), latest), 12000, failure, true);
+    }
+  }
   stats.drinks++;
-  rememberDrinks({used: offer.used + 1, limit: offer.limit});
-  refillPending = false; // The purchase was verified; another refill may be needed.
+  refillPending = false;
+  rememberDrinks(confirmation, confirmation.free ?? null);
   if (dailyLimitReached()) {
     try {
       await closeDrinkPanel(id);
@@ -873,70 +1092,101 @@ async function waitForMap(id) {
   let list = [];
   let since = 0;
   return until(id, () => {
-    if (levelUpPanel() || policeWarning()) return 'result';
+    if (levelUpPanel() || policeWarning() || missionIntroMarker()) return 'result';
     if (scanning || !mapReady() || !Number.isFinite(energyAvailable())) {
       list = [];
-      since = 0;
       return null;
     }
     const current = npcs();
     if (!sameNpcs(list, current)) {
       list = current;
-      since = Date.now();
+      since = uiNow();
     }
-    return list.length && Date.now() - since >= 1000 ? list : null;
-  }, 30000, 'Map did not become ready for the next mission.');
+    return list.length && uiNow() - since >= 750 ? list : null;
+  }, 30000, 'Map did not become ready for the next mission.', true);
 }
 
 async function autoRun(id) {
   let checkedDaily = false;
-  let retries = 0;
+  let scanList = [];
+  let failures = 0;
 
-  async function retryScan(message) {
+  async function retry(message) {
     active(id);
-    if (++retries > 5) throw new Error(message);
-    status = `${message} Retrying (${retries}/5)...`;
-    await wait(1500);
+    if (!document.hidden && ++failures > 5) throw new Error(message);
+    status = document.hidden ? `Background tab: ${message} Retrying...` : `${message} Retrying (${failures}/5)...`;
+    console.warn('[Mafia XP]', status);
+    await wait(1000);
     active(id);
   }
 
   try {
     while (running && id === runId) {
+      if (!autoRefill) checkedDaily = false;
       status = 'Waiting for the map to load...';
       const ready = await waitForMap(id);
       if (ready === 'result') {
         await finishMission(id);
+        scanList = [];
         continue;
       }
       if (autoRefill && !checkedDaily) {
         status = 'Checking daily drinks...';
-        await findRefillNpc(() => refillEnabled(id));
+        const refillNpc = await findRefillNpc(() => active(id));
         active(id);
-        checkedDaily = true;
+        if (autoRefill && (dailyDrinks === null || paidLimitReached()) && refillNpc) {
+          try {
+            await openNpc(refillNpc, id);
+          } finally {
+            mouse(refillNpc, 'mouseout');
+            mouse(refillNpc, 'mouseleave');
+          }
+          const panel = await until(id, drinkPanel, 8000, 'Drinks panel not found.', true);
+          rememberDrinks(drinksCount(panel), panelFreeDrinks(panel));
+          await closeDrinkPanel(id);
+        }
+        if (autoRefill && dailyDrinks === null) {
+          await retry('Could not read daily drinks.');
+          continue;
+        }
+        checkedDaily = autoRefill;
       }
       if (autoRefill && dailyLimitReached()) throw new Error('Daily drinks limit reached (10/10).');
-      status = 'Calculating missions...';
       const list = npcs();
       if (!mapReady() || !sameNpcs(ready, list)) {
-        await retryScan('Mission map changed.');
+        scanList = [];
+        await retry('Mission map changed.');
         continue;
       }
-      reset(0);
-      scanAt = 0;
+      if (!sameNpcs(scanList, list)) {
+        reset(0);
+        scanAt = 0;
+        scanList = list;
+      }
       await scan(list, revision);
       active(id);
-      if (await closeFamilyWar(id)) continue;
-      if (levelUpPanel() || onPolicePage()) {
-        await finishMission(id);
+      if (await closeFamilyWar(id)) {
+        scanList = [];
         continue;
       }
-      if (!mapReady() || !sameNpcs(list) || list.some(npc => !missions.has(key(npc)))) {
-        await retryScan('Could not read all missions.');
+      if (levelUpPanel() || onPolicePage() || missionIntroMarker()) {
+        await finishMission(id);
+        scanList = [];
+        continue;
+      }
+      if (!mapReady() || !sameNpcs(list)) {
+        scanList = [];
+        await retry('Mission map changed during reading.');
+        continue;
+      }
+      const missing = list.filter(npc => !missions.has(key(npc)));
+      if (missing.length) {
+        await retry(`Mission data missing: ${missing.map(npc => key(npc).slice(6)).join(', ')}.`);
         continue;
       }
       const available = energyAvailable();
       if (!Number.isFinite(available)) {
-        await retryScan('Could not read current energy.');
+        await retry('Could not read current energy.');
         continue;
       }
       const npc = bestNpc(list, available);
@@ -944,7 +1194,8 @@ async function autoRun(id) {
         if (!autoRefill) throw new Error('Not enough energy.');
         if (refillPending) throw new Error('Previous refill was not verified. No further purchases attempted.');
         await refillEnergy(id);
-        retries = 0;
+        scanList = [];
+        failures = 0;
         continue;
       }
       const mission = missions.get(key(npc));
@@ -956,7 +1207,8 @@ async function autoRun(id) {
       } catch (error) {
         active(id);
         if (mapReady()) {
-          await retryScan(`${mission.name}: NPC mission panel did not open.`);
+          scanList = [];
+          await retry(`${mission.name}: NPC mission panel did not open.`);
           continue;
         }
         throw error;
@@ -967,18 +1219,17 @@ async function autoRun(id) {
       const details = await until(id, () => {
         const info = missionDetails(start);
         return info && Number.isFinite(info.energy) && Number.isFinite(info.xp) ? info : null;
-      }, 5000, 'Could not verify mission duration and values.');
+      }, 5000, 'Could not verify mission duration and values.', true);
       if (Math.abs(details.energy - mission.energy) > 0.001 || details.xp !== mission.xp) throw new Error('Mission values changed.');
+      await until(id, () => enabled(start) && frontButton('Start') === start, 5000, 'Start is disabled.', true);
       const current = energyAvailable();
-      if (Number.isFinite(current) && details.energy > current) throw new Error('Not enough energy.');
-      await until(id, () => enabled(start) && frontButton('Start') === start, 5000, 'Start is disabled.');
+      if (!Number.isFinite(current) || details.energy > current) throw new Error('Not enough energy or current energy could not be verified.');
       active(id);
       start.click();
       const finish = Date.now() + (details.seconds + 5) * 1000;
       status = `${mission.name}: ${details.time} + 5 seconds remaining.`;
-      await until(id, () => !frontButton('Start') && (button('Cancel') || button('Okay') || missionIntroMarker() || frontResultButton('Okay', document, true) || policeWarning()), 10000, 'Mission did not start.');
+      await until(id, () => !buttons('Start').length && (buttons('Cancel').length || missionIntroMarker() || frontResultButton('Okay', document, true) || policeWarning()), 10000, 'Mission did not start.', true);
       const escaped = await waitForMission(id, finish);
-
       const reward = await finishMission(id, true, escaped);
       active(id);
       stats.missions++;
@@ -986,10 +1237,10 @@ async function autoRun(id) {
         stats.cash += reward.cash;
         stats.xp += reward.xp;
       }
-      refillPending = false;
-      retries = 0;
+      scanList = [];
+      failures = 0;
       status = `Mission completed (${stats.missions}). Preparing the next mission...`;
-      await wait(1000);
+      await wait(500);
     }
   } catch (error) {
     if (running && id === runId) {
@@ -1000,23 +1251,31 @@ async function autoRun(id) {
 }
 
 function tick() {
-  if (running) return;
+  if (running || runTask || document.hidden) return;
+  if (!scanning) syncDailyDrinks();
+  if (!mapReady()) {
+    idleMapReady = false;
+    return;
+  }
   const list = npcs();
   const current = list.map(key).sort().join('|');
-  if (current !== map) {
+  if (!idleMapReady || current !== map || !sameNpcs(idleNpcs, list)) {
+    idleMapReady = true;
+    idleNpcs = list;
     map = current;
     dailyScanDone = false;
     reset(150);
   }
-  if (!list.length) return;
-  if (!scanning) syncDailyDrinks();
   const open = popovers();
-  if (!scanning && scanAt && Date.now() >= scanAt && !open.length && mapReady() && !document.hidden) {
-    scanAt = 0;
-    scan(list, revision).catch(error => console.warn('[Mafia XP]', error));
-  }
-  if (!scanning && !scanAt) {
+  if (!scanning) {
     for (const popup of open) list.some(npc => read(npc, popup));
+    if (!scanAt && (!dailyScanDone || list.some(npc => !missions.has(key(npc))))) {
+      scanAt = Date.now() + 500;
+    }
+    if (scanAt && Date.now() >= scanAt && !open.length) {
+      scanAt = 0;
+      scan(list, revision).catch(error => console.warn('[Mafia XP]', error));
+    }
   }
   highlight(list);
 }
@@ -1037,19 +1296,25 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.mafiaXP === 'refillOff') autoRefill = false;
   if (message.mafiaXP === 'toggle') {
     if (running) stop('Stopped.');
-    else if (mapReady()) {
+    else if (!runTask && mapReady()) {
+      if (autoRefill) {
+        dailyDrinks = null;
+        freeDrinks = null;
+      }
+      idleMapReady = false;
       running = true;
       const id = ++runId;
       reset(0);
       status = 'Starting...';
-      wait(350).then(() => {
-        if (running && id === runId) autoRun(id);
-      });
+      runTask = wait(350).then(() => {
+        if (running && id === runId) return autoRun(id);
+      }).finally(() => { runTask = null; tick(); });
     } else status = 'Return to The Godfather map.';
   }
-  const canStart = mapReady();
-  respond({running, canStart, autoRefill, dailyDrinks, stats: {...stats}, status: running || canStart ? status : status === 'Ready.' ? 'Return to The Godfather map.' : status});
+  const canStart = !runTask && mapReady();
+  respond({running, canStart, autoRefill, dailyDrinks, freeDrinks, stats: {...stats}, status: running || canStart ? status : status === 'Ready.' ? 'Return to The Godfather map.' : status});
 });
 
+document.addEventListener('visibilitychange', tick);
 setInterval(tick, 200);
 tick();

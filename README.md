@@ -1,4 +1,4 @@
-# Mafia XP Optimizer v2.4
+# Mafia XP Optimizer v2.9.2
 
 ## Türkçe
 
@@ -8,7 +8,7 @@ Mafia Reborn (Goodgame Gangster) için ücretsiz bir Chrome eklentisi. En yükse
 
 - **Auto Missions:** En verimli yapılabilir görevi otomatik başlatır ve tamamlar. Stop ile durdurulur.
 - **Auto Refill Energy:** Enerji yetersizse ücretsiz içecek veya 125 Gold karşılığında bir içecek alır. Varsayılan olarak kapalıdır.
-- Günlük içecek limiti 10/10 olduğunda otomatik enerji yenileme açıkken görev sistemi durur.
+- Günlük ücretli içecek limiti 10/10 olduğunda kalan ücretsiz içecekler 10+N/10 olarak gösterilir. Otomatik enerji yenileme, ücretsiz içecekler de bittikten sonra durur. NPC işaretleme otomasyon kapalıyken de çalışır.
 - Polis ekranında Escape'e basar; seviye atlama ve Family War bildirimlerini kapatır.
 - Kazanılan para, XP, tamamlanan görevler ve günlük içecek sayısını gösterir.
 
@@ -30,7 +30,7 @@ A free Chrome extension for Mafia Reborn (Goodgame Gangster). It finds the missi
 
 - **Auto Missions:** Automatically starts and completes the most efficient affordable mission. Click Stop to end automation.
 - **Auto Refill Energy:** Takes one free drink or buys one for 125 Gold when energy is insufficient. Off by default.
-- Stops automated missions at the daily drink limit (10/10) when auto refill is enabled.
+- At the paid drink limit (10/10), remaining free drinks are shown as 10+N/10. With auto refill enabled, automation stops only when no free drinks remain. NPC highlighting also works when automation is off.
 - Selects Escape on police encounters and dismisses level-up and Family War notifications.
 - Displays cash earned, XP earned, completed missions and daily drink count.
 
