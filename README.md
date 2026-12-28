@@ -166,4 +166,8 @@ If you enjoy the extension and would like to support the developer, feel free to
 - **Discord:** `burhany`
 - **GitHub:** [BurhanYslmn/GoodgameGangster](https://github.com/BurhanYslmn/GoodgameGangster)
 
-**Contact me for a more advanced version of this plugin with better protection against potential anti-cheat issues.**
+---
+
+**Bu eklentinin daha gelişmiş ve olası anti-cheat (hile koruma) sorunlarına karşı daha dayanıklı versiyonu için belirli bir ücret karşılığında bana ulaşabilirsiniz.**
+
+**Contact me if you're interested in purchasing a more advanced version of this plugin that handles potential anti-cheat issues much better.**
