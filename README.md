@@ -152,9 +152,11 @@ Chrome and the game tab must remain open. System sleep, a frozen tab or connecti
 
 ---
 
-*Bu eklenti bağımsız bir projedir. Kullanırken oyunun kurallarına dikkat et.*
+### Lütfen Oku/Please Read !!!
 
-*This is an independent project. Please follow the game's rules when using it.*
+*Bu eklentiyi kullanmadan önce oyun kurallarına göz atmayı unutmayın. Kullanımdan doğabilecek sorunlarda sorumluluk kabul etmiyoruz ve ban yememe garantisi vermiyoruz.*
+
+*Please make sure to review the game's rules before using this plugin. We take no responsibility for any issues that may arise and cannot guarantee that you won't get banned.*
 
 ## 💜 Geliştiriciyi Destekle / Support the Developer
 
