@@ -162,7 +162,8 @@ Eklentiyi beğendiyseniz ve geliştiriciyi desteklemek isterseniz Discord üzeri
 
 If you enjoy the extension and would like to support the developer, feel free to reach out to me on Discord. Your suggestions and feedback are always welcome. Thanks for your support!
 
-**Contact me for a more advanced version of this plugin with better protection against potential anti-cheat issues.**
 
 - **Discord:** `burhany`
 - **GitHub:** [BurhanYslmn/GoodgameGangster](https://github.com/BurhanYslmn/GoodgameGangster)
+
+**Contact me for a more advanced version of this plugin with better protection against potential anti-cheat issues.**
